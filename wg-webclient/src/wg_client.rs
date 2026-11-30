@@ -310,7 +310,7 @@ impl WgClient {
             icmp_discovery::bind_discovery_socket(&mut iface.borrow_mut(), handle);
             let mut nonce = [0; 16];
             getrandom::fill(&mut nonce).unwrap();
-            let mut discovery = PeerDiscovery::new(crate::utils::now(), nonce);
+            let mut discovery = PeerDiscovery::new(nonce);
             if let Some((_, peer)) = fallback { discovery = discovery.with_ipv4_fallback(peer); }
             (Rc::new(RefCell::new(None)), Some(handle),
                 Some(Rc::new(RefCell::new(discovery))))

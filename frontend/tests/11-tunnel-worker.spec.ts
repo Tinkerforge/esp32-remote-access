@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { connect, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { gzipSync } from 'node:zlib';
-import { test } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import sodium from 'libsodium-wrappers';
 import { startTunnelPeer } from './tunnel-peer';
 
@@ -38,6 +39,8 @@ test.describe('built worker tunnels', () => {
   let port: number;
   let autoPeer = 'v4';
   let previousDiscoverySource: string | undefined;
+  let reconnectSocket: Duplex | undefined;
+  let delayReplacementHandshake = false;
 
   test.beforeAll(async () => {
     test.setTimeout(180_000);
@@ -114,7 +117,18 @@ test.describe('built worker tunnels', () => {
         upstream.write(`GET /${target} HTTP/1.1\r\n` + req.rawHeaders.reduce((text, header, index) =>
           text + (index % 2 === 0 ? `${header}: ` : `${header}\r\n`), '') + '\r\n');
         if (head.length) upstream.write(head);
-        socket.pipe(upstream).pipe(socket);
+        upstream.pipe(socket);
+        if (id === 'auto') reconnectSocket = socket;
+        if (id === 'auto' && delayReplacementHandshake) {
+          delayReplacementHandshake = false;
+          // Simulate a relay accepting the WebSocket before the rebooted
+          // device can receive WireGuard traffic. Drop early initiations.
+          socket.resume();
+          const timer = setTimeout(() => socket.pipe(upstream), 22_000);
+          socket.once('close', () => clearTimeout(timer));
+        } else {
+          socket.pipe(upstream);
+        }
       });
       upstream.on('error', () => socket.destroy());
       socket.on('error', () => upstream.destroy());
@@ -260,6 +274,47 @@ test.describe('built worker tunnels', () => {
       previousDiscoverySource = discoverySource;
     });
   }
+
+  test('an open IPv6 tunnel recovers after a slow replacement WireGuard handshake', async ({ page }) => {
+    test.setTimeout(60_000);
+    autoPeer = 'v6-discovery';
+    await page.goto(`http://127.0.0.1:${port}/`);
+    type ReconnectState = { ready: number; http: string[]; websocket: number; errors: unknown[] };
+    type ReconnectWindow = typeof window & { reconnectState: ReconnectState };
+
+    await page.evaluate(({ workerFile, secret }) => {
+      const worker = new Worker(`/assets/${workerFile}`, { type: 'module' });
+      const state: ReconnectState = { ready: 0, http: [], websocket: 0, errors: [] };
+      (window as ReconnectWindow).reconnectState = state;
+      worker.onerror = event => state.errors.push(event.message);
+      worker.onmessage = ({ data }) => {
+        if (data === 'started') worker.postMessage({ type: 4, data: {
+          chargerID: 'auto', port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: false,
+        } });
+        if (data === 'ready') {
+          state.ready++;
+          worker.postMessage('connect');
+          worker.postMessage({ type: 2, id: String(state.ready), data: {
+            method: 'GET', headers: [], url: `${location.origin}/status`,
+          } });
+        }
+        if (data.type === 0 && data.data === 'peer-ws') state.websocket++;
+        if (data.type === 3 && data.data.status === 200 && new TextDecoder().decode(data.data.body) === 'peer-v6') {
+          state.http.push(data.id);
+        }
+        if (data.type === 5 || data.unresolved) state.errors.push(data);
+      };
+    }, { workerFile, secret });
+
+    const readState = () => page.evaluate(() => (window as ReconnectWindow).reconnectState);
+    await expect.poll(readState).toEqual({ ready: 1, http: ['1'], websocket: 1, errors: [] });
+    assert.ok(reconnectSocket);
+    delayReplacementHandshake = true;
+    reconnectSocket.write(Buffer.from('\x81\x09reconnect', 'latin1'));
+    await expect.poll(readState, { timeout: 40_000 }).toEqual({
+      ready: 2, http: ['1', '2'], websocket: 2, errors: [],
+    });
+  });
 
   test('iframe uses cached HTML or falls back to the tunnel', async ({ page }) => {
     const caches = ['disconnected', 'stalled', 'invalid-gzip', 'valid'];

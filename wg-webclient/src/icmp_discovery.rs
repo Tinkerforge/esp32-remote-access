@@ -36,9 +36,6 @@ use crate::{interface::Interface, wg_device::IsUp};
 pub const ALL_NODES_ADDRESS: Ipv6Address = Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 pub const DISCOVERY_IDENT: u16 = 0x5757;
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-// Legacy management may itself take ten seconds to select IPv4 before the
-// server can start this user tunnel. Leave room for that authenticated setup.
-const AUTO_DETECTION_TIMEOUT: Duration = Duration::from_secs(20);
 pub const IPV6_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -46,7 +43,7 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// resolve it. The random payload also prevents replies from an old client or
 /// earlier session from satisfying a new request with the same sequence number.
 pub struct PeerDiscovery {
-    started: Instant,
+    deadline: Option<Instant>,
     next_request: Instant,
     nonce: [u8; 16],
     outstanding: Vec<u16>,
@@ -57,10 +54,10 @@ pub struct PeerDiscovery {
 }
 
 impl PeerDiscovery {
-    pub fn new(now: Instant, nonce: [u8; 16]) -> Self {
+    pub fn new(nonce: [u8; 16]) -> Self {
         Self {
-            started: now,
-            next_request: now,
+            deadline: None,
+            next_request: Instant::ZERO,
             nonce,
             outstanding: Vec::new(),
             first_request: None,
@@ -82,7 +79,9 @@ impl PeerDiscovery {
         local: Ipv6Address,
         now: Instant,
     ) -> Option<IpAddress> {
-        if self.failed || self.finished {
+        // The relay WebSocket can be open while the device is still rebooting.
+        // Start discovery only once the authenticated WireGuard tunnel is up.
+        if self.failed || self.finished || !iface.is_up() {
             return None;
         }
         // Prefer a validated reply already received over a simultaneous timeout.
@@ -92,7 +91,8 @@ impl PeerDiscovery {
             self.finished = true;
             return Some(IpAddress::Ipv6(peer));
         }
-        let expired = now >= self.deadline();
+        let deadline = *self.deadline.get_or_insert(now + DISCOVERY_TIMEOUT);
+        let expired = now >= deadline;
         if self.first_request.is_some_and(|first| expired || now - first >= IPV6_PROBE_TIMEOUT) {
             if let Some(peer) = self.fallback {
                 self.finished = true;
@@ -101,11 +101,6 @@ impl PeerDiscovery {
         }
         if expired {
             self.failed = true;
-            return None;
-        }
-        // is_up includes the authenticated WireGuard handshake. Do not spend
-        // the probe budget while the relay is still starting the device tunnel.
-        if !iface.is_up() {
             return None;
         }
         if now >= self.next_request {
@@ -119,24 +114,13 @@ impl PeerDiscovery {
         None
     }
 
-    fn deadline(&self) -> Instant {
-        self.started + if self.fallback.is_some() {
-            AUTO_DETECTION_TIMEOUT
-        } else {
-            DISCOVERY_TIMEOUT
-        }
-    }
-
     pub fn poll_at(&self, tunnel_ready: bool) -> Option<Instant> {
-        if self.failed || self.finished {
+        if !tunnel_ready || self.failed || self.finished {
             return None;
         }
-        let mut deadline = self.deadline();
+        let mut deadline = self.deadline.unwrap_or(Instant::ZERO).min(self.next_request);
         if let (Some(_), Some(first)) = (self.fallback, self.first_request) {
             deadline = deadline.min(first + IPV6_PROBE_TIMEOUT);
-        }
-        if tunnel_ready {
-            deadline = deadline.min(self.next_request);
         }
         Some(deadline)
     }
@@ -249,20 +233,27 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn legacy_management_startup_does_not_consume_the_user_probe_budget() {
+    fn delayed_handshake_does_not_consume_the_user_probe_budget() {
         let (mut iface, handle, _, _) = test_interface();
         let local = "fe80::3".parse().unwrap();
         let legacy = "10.123.1.2".parse().unwrap();
-        let mut discovery = PeerDiscovery::new(Instant::from_millis(0), [7; 16]).with_ipv4_fallback(legacy);
-        // The first authenticated user probe becomes possible only after the
-        // server's management IPv4 fallback and user WireGuard handshake.
-        assert_eq!(discovery.poll(&mut iface, handle, local, Instant::from_millis(11000)), None);
+        let mut discovery = PeerDiscovery::new([7; 16]).with_ipv4_fallback(legacy);
+        assert_eq!(discovery.poll_at(false), None);
+        assert_eq!(discovery.poll_at(true), Some(Instant::ZERO));
+        let connected_at = Instant::from_millis(22_000);
+        assert_eq!(
+            discovery.poll(&mut iface, handle, local, connected_at),
+            None
+        );
         assert!(!discovery.failed);
-        assert_eq!(discovery.poll(&mut iface, handle, local, Instant::from_millis(13999)), None);
-        assert_eq!(discovery.poll(&mut iface, handle, local, Instant::from_millis(14000)), Some(IpAddress::Ipv4(legacy)));
-        let mut no_handshake = PeerDiscovery::new(Instant::from_millis(0), [8; 16]).with_ipv4_fallback(legacy);
-        assert_eq!(no_handshake.poll(&mut iface, handle, local, Instant::from_millis(20000)), None);
-        assert!(no_handshake.failed);
+        assert_eq!(
+            discovery.poll(&mut iface, handle, local, connected_at + Duration::from_millis(2999)),
+            None
+        );
+        assert_eq!(
+            discovery.poll(&mut iface, handle, local, connected_at + IPV6_PROBE_TIMEOUT),
+            Some(IpAddress::Ipv4(legacy))
+        );
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -272,7 +263,7 @@ mod tests {
         let (mut iface, handle, _, tx) = test_interface();
         iface.add_ip_address("10.123.1.3/24".parse().unwrap());
         let peer = "10.123.1.2".parse().unwrap();
-        let mut discovery = PeerDiscovery::new(Instant::from_millis(0), [7; 16]).with_ipv4_fallback(peer);
+        let mut discovery = PeerDiscovery::new([7; 16]).with_ipv4_fallback(peer);
         let local = "fe80::3".parse().unwrap();
         for ms in (0..3000).step_by(500) {
             assert_eq!(discovery.poll(&mut iface, handle, local, Instant::from_millis(ms)), None);
@@ -316,7 +307,7 @@ mod tests {
             let source = source.parse().unwrap();
             let legacy = "10.123.1.2".parse().unwrap();
             let nonce = [7; 16];
-            let mut discovery = PeerDiscovery::new(Instant::from_millis(0), nonce).with_ipv4_fallback(legacy);
+            let mut discovery = PeerDiscovery::new(nonce).with_ipv4_fallback(legacy);
             discovery.poll(&mut iface, handle, local, Instant::from_millis(0));
             let reply = Icmpv6Repr::EchoReply { ident: DISCOVERY_IDENT, seq_no: 0, data: &nonce };
             let repr = Ipv6Repr { src_addr: source, dst_addr: local, next_header: IpProtocol::Icmpv6,
@@ -472,7 +463,7 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn discovery_is_bounded_and_medium_ip_transmits_multicast() {
         let (mut iface, handle, _, tx) = test_interface();
-        let mut discovery = PeerDiscovery::new(Instant::from_millis(0), [7; 16]);
+        let mut discovery = PeerDiscovery::new([7; 16]);
         let local = "fe80::3".parse().unwrap();
         for milliseconds in (0..10_000).step_by(100) {
             assert_eq!(
