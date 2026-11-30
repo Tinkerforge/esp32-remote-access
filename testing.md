@@ -204,14 +204,40 @@ npx playwright test tests/07-remote-firmware.spec.ts --project=chromium
 ## WASM tests
 
 `wg-webclient` targets `wasm32-unknown-unknown` through `.cargo/config.toml`.
-Its tests use `wasm-bindgen-test`, including worker-based network-stack tests.
-Run them from that crate with a browser runner, for example:
+The suite includes packet-level tests and browser integration tests. The
+integration tests use two processes that run at the same time. Headless Chrome
+runs the real WebAssembly client, and a native Rust test peer simulates the
+remote end of the WireGuard tunnel. Both run locally, so no charger is needed.
+
+For example, one test starts with saved IPv4 addresses and checks that the
+client discovers the peer's current IPv6 address, receives HTTP and WebSocket
+responses through the tunnel, and uses IPv6 for the inner TCP packets.
+Other cases exercise reconnecting with a new peer address and falling back to
+IPv4 when the peer does not answer IPv6 discovery probes.
+[Tunnel tests](wg-webclient/src/wg_client.rs)
+
+In the first terminal, start the native peer from `wg-webclient/`. On Linux
+x86-64, run:
 
 ```sh
-wasm-pack test --headless --chrome
+cargo run --locked --target x86_64-unknown-linux-gnu --example tunnel_peer
 ```
 
-This is separate from the frontend Vitest and Playwright suites.
+Wait for `LISTENING 18081` and leave the peer running. It listens on both
+`127.0.0.1:18081` and `[::1]:18081` and answers discovery, HTTP, and WebSocket
+traffic through WireGuard. [Test peer](wg-webclient/tests/fixtures/tunnel_peer.rs)
+
+In the second terminal, run the suite from `wg-webclient/` with Chrome installed
+and a matching ChromeDriver on your `PATH`:
+
+```sh
+wasm-pack test --headless --chrome --locked
+```
+
+Press Ctrl+C in the first terminal to stop the peer when the tests finish.
+GitHub Actions runs the same two processes in one step. It starts the peer in
+the background, waits for it to listen, runs the tests in headless Chrome, and
+stops the peer when the step exits. [Frontend CI](.github/workflows/frontend-tests.yml)
 
 ## Browser tunnel polling benchmark
 

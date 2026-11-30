@@ -5,12 +5,14 @@ on:
     branches: [ main ]
     paths:
       - 'frontend/**'
+      - 'wg-webclient/**'
       - '.nvmrc'
       - '.github/workflows/frontend-tests.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'frontend/**'
+      - 'wg-webclient/**'
       - '.nvmrc'
       - '.github/workflows/frontend-tests.yml'
 
@@ -40,6 +42,25 @@ jobs:
 
     - name: Install wasm-pack
       run: npm install -g wasm-pack
+
+    - name: Run Rust/WASM tests in headless Chrome
+      working-directory: ./wg-webclient
+      shell: bash
+      run: |
+        cargo build --locked --target x86_64-unknown-linux-gnu --example tunnel_peer
+        peer_log=$(mktemp)
+        target/x86_64-unknown-linux-gnu/debug/examples/tunnel_peer >"$peer_log" 2>&1 &
+        peer_pid=$!
+        cleanup() {
+          kill "$peer_pid" 2>/dev/null || true
+          wait "$peer_pid" 2>/dev/null || true
+          cat "$peer_log"
+          rm -f "$peer_log"
+        }
+        trap cleanup EXIT
+
+        timeout 10s bash -c 'until grep -qx "LISTENING 18081" "$1"; do sleep 0.1; done' _ "$peer_log"
+        wasm-pack test --headless --chrome --chromedriver "$CHROMEWEBDRIVER/chromedriver" --locked
 
     - name: Install dependencies
       working-directory: ./frontend
