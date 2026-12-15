@@ -67,6 +67,9 @@
   "overrides": {
     "mailisk": {
       "nodemailer": "^10.0.9"
+    },
+    "css-select": {
+      "css-what": "^8.1.0"
     }
   },
   "allowScripts": {
