@@ -83,7 +83,7 @@ export const de ={
         "remove": "Löschen",
         "close": "Schließen",
         "loading_secret_failed": "Laden des Secrets ist mit dem Code {{status}} fehlgeschlagen: {{response}}. Bitte lade die Seite neu.",
-        "loading_keys_failed": "Laden des Verbindungsschlüssels mit dem code {{status}} fehlgeschlagen: {{response}}. Bitte lade die Seite neu.",
+        "loading_keys_failed": "Laden des Verbindungsschlüssels mit dem Fehler {{status}} fehlgeschlagen: {{response}}. Bitte lade die Seite neu.",
         "all_keys_in_use": "Zur Zeit sind alle Fernzugriffsverbindungen belegt",
         "no_keys": "Bitte lerne das Gerät erneut an",
         "loading_devices_failed": "Laden der Geräte ist mit dem Code {{status}} fehlgeschlagen: {{response}}. Bitte lade die Seite neu.",
