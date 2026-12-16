@@ -1,15 +1,17 @@
 import { useLocation } from "preact-iso";
 import Nav from "react-bootstrap/Nav";
-import { AppState, bc, fetchClient, FRONTEND_URL, loggedIn, resetSecret, clearSecretKeyFromServiceWorker } from "../utils";
+import { AppState, fetchClient, FRONTEND_URL, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, leaveAccount } from "../utils";
 import { useTranslation } from "react-i18next";
 import { Navbar } from "react-bootstrap";
 import Median from "median-js-bridge";
 import i18n from "../i18n";
 import { useEffect, useState } from "preact/hooks";
-import { Key, LogOut, Server, User } from "react-feather";
+import { Key, Server } from "react-feather";
 import { signal } from "@preact/signals";
 import logo from "logo";
 import { showAlert } from "./Alert";
+import { accountApiBase, accounts, activeAccount, removeAccount, removeAllAccounts, updateAccount } from "../accounts";
+import { AccountMenu, ADD_ACCOUNT_QUERY_PARAM } from "./AccountSwitcher";
 
 export const connected = signal(false);
 const accountEmail = signal("");
@@ -23,12 +25,25 @@ export async function logout(logout_all: boolean) {
         }
 
         resetSecret();
-        localStorage.removeItem("loginSalt");
-        await clearSecretKeyFromServiceWorker();
+        if (activeAccount) {
+            await clearSecretKeyFromServiceWorker(activeAccount.id);
+            removeAccount(activeAccount.id);
+        }
 
-        loggedIn.value = AppState.LoggedOut;
-        bc.postMessage("logout");
+        leaveAccount();
     }
+
+export async function logoutAllAccounts() {
+    // Plain fetch skips the 401 refresh, which could switch to another account before all are logged out.
+    await Promise.allSettled(accounts.value
+        .filter((account) => !account.expired)
+        .map((account) => fetch(`${accountApiBase(account.id)}/user/logout?logout_all=false`, {credentials: "same-origin"})));
+
+    resetSecret();
+    await clearAllSecretKeysFromServiceWorker();
+    removeAllAccounts();
+    loggedIn.value = AppState.LoggedOut;
+}
 
 export function setAppNavigation() {
     const items = [
@@ -46,6 +61,18 @@ export function setAppNavigation() {
             label: i18n.t("navbar.token"),
             url: `${FRONTEND_URL}/tokens`,
             icon: "fas fa-key"
+        },
+        ...accounts.value
+            .filter((account) => account.id !== activeAccount?.id && !account.expired)
+            .map((account) => ({
+                label: i18n.t("navbar.switch_to", {email: account.email}),
+                url: `${FRONTEND_URL}/devices?account=${encodeURIComponent(account.id)}`,
+                icon: "fas fa-exchange-alt"
+            })),
+        {
+            label: i18n.t("navbar.add_account"),
+            url: `${FRONTEND_URL}/devices?${ADD_ACCOUNT_QUERY_PARAM}=true`,
+            icon: "fas fa-user-plus"
         }
     ];
     Median.sidebar.setItems({ items, enabled: true, persist: true });
@@ -65,6 +92,9 @@ export function CustomNavbar() {
                 const { data } = await fetchClient.GET("/user/me", { credentials: "same-origin" });
                 if (active && data) {
                     accountEmail.value = data.email;
+                    if (activeAccount && activeAccount.email !== data.email) {
+                        updateAccount(activeAccount.id, { email: data.email });
+                    }
                 }
             } catch (error) {
                 console.warn("Failed to load account information", error);
@@ -101,24 +131,15 @@ export function CustomNavbar() {
                                 {t("token")}
                             </p>
                         </Nav.Link>
-                        <Nav.Link className="d-flex align-items-center" onClick={() => setExpanded(false)} href="/user" active={ path === "/user"}>
-                            <User />
-                            <p class="ms-1 mb-0">
-                                {accountEmail.value}
-                            </p>
-                        </Nav.Link>
                     </Nav>
                     <hr class="d-block d-md-none my-1" style={{color: "#5a6268"}} />
                     <Nav className="ps-2">
-                        <Nav.Link className="d-flex align-items-center" onClick={(e) => {
-                            e.preventDefault();
-                            logout(false);
-                        }}>
-                            <LogOut />
-                            <p class="ms-1 mb-0">
-                                {t("logout")}
-                            </p>
-                        </Nav.Link>
+                        <AccountMenu
+                            email={accountEmail.value}
+                            active={path === "/user"}
+                            onNavigate={() => setExpanded(false)}
+                            onLogout={() => logout(false)}
+                            onLogoutAll={() => logoutAllAccounts()} />
                     </Nav>
                 </Navbar.Collapse>
         </Navbar>

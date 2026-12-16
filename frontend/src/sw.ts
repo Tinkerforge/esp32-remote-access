@@ -22,23 +22,26 @@ import { Message, MessageType, FetchMessage, ResponseMessage } from "./types";
 declare const self: ServiceWorkerGlobalScope;
 declare const __BUILD_TIMESTAMP__: string;
 
-let lastAccessTokenRefresh = 0;
-let responseCache: Response | null = null;
+const accessTokenRefreshes = new Map<string, { time: number, response: Response }>();
 
 const pendingResolvers = new Map<string, (response: Response) => void>();
 
 const SECRET_CACHE_NAME = 'secret-cache-v1';
 
-async function storeSecretKeyInCache(secretKey: string): Promise<void> {
-    const cache = await caches.open(SECRET_CACHE_NAME);
-    const response = new Response(secretKey);
-    await cache.put('secret-key', response);
+function secretCacheKey(accountId?: string) {
+    return accountId ? `secret-key/${accountId}` : 'secret-key';
 }
 
-async function getSecretKeyFromCache(): Promise<string | null> {
+async function storeSecretKeyInCache(secretKey: string, accountId?: string): Promise<void> {
+    const cache = await caches.open(SECRET_CACHE_NAME);
+    const response = new Response(secretKey);
+    await cache.put(secretCacheKey(accountId), response);
+}
+
+async function getSecretKeyFromCache(accountId?: string): Promise<string | null> {
     try {
         const cache = await caches.open(SECRET_CACHE_NAME);
-        const response = await cache.match('secret-key');
+        const response = await cache.match(secretCacheKey(accountId));
         if (response) {
             const secretKey = await response.text();
             return secretKey;
@@ -49,12 +52,20 @@ async function getSecretKeyFromCache(): Promise<string | null> {
     return null;
 }
 
-async function clearSecretKeyFromCache(): Promise<void> {
+async function clearSecretKeyFromCache(accountId?: string): Promise<void> {
     try {
         const cache = await caches.open(SECRET_CACHE_NAME);
-        await cache.delete('secret-key');
+        await cache.delete(secretCacheKey(accountId));
     } catch (e) {
         console.error('Service Worker: Failed to clear secretKey from cache:', e);
+    }
+}
+
+async function clearAllSecretKeysFromCache(): Promise<void> {
+    try {
+        await caches.delete(SECRET_CACHE_NAME);
+    } catch (e) {
+        console.error('Service Worker: Failed to clear secretKeys from cache:', e);
     }
 }
 
@@ -71,6 +82,7 @@ function handleWGRequest(event: FetchEvent) {
     if (event.request.headers.has("X-Connection-Id") || url.startsWith("/wg-")) {
         let receiverId = "";
         let chargerId: string | null = null;
+        let accountId: string | null = null;
         if (url.startsWith("/wg-")) {
             url = url.replace("/wg-", "");
             const first = url.indexOf("/");
@@ -78,7 +90,9 @@ function handleWGRequest(event: FetchEvent) {
             url = url.replace(receiverId, "");
             const parsedUrl = new URL(url, self.location.origin);
             chargerId = parsedUrl.searchParams.get("charger");
+            accountId = parsedUrl.searchParams.get("account");
             parsedUrl.searchParams.delete("charger");
+            parsedUrl.searchParams.delete("account");
             url = parsedUrl.pathname;
         } else {
             receiverId = event.request.headers.get("X-Connection-Id") as string;
@@ -87,7 +101,8 @@ function handleWGRequest(event: FetchEvent) {
             if (chargerId) {
                 try {
                     const params = new URLSearchParams({ charger: chargerId });
-                    const response = await fetch(`/api/webinterface?${params}`, {
+                    const apiBase = accountId ? `/api/accounts/${encodeURIComponent(accountId)}` : "/api";
+                    const response = await fetch(`${apiBase}/webinterface?${params}`, {
                         cache: "no-cache",
                         headers: event.request.headers,
                         signal: AbortSignal.timeout(5000),
@@ -151,27 +166,27 @@ function handleWGRequest(event: FetchEvent) {
 
 function handleFetch(event: FetchEvent) {
     if (!handleWGRequest(event) && event.request.url.indexOf("/jwt_refresh") !== -1) {
+        const url = event.request.url;
         const now = Date.now();
-        // In case the last access token refresh we lie to the client that the token was refreshed
+        const cached = accessTokenRefreshes.get(url);
+        // In case the last access token refresh of this session is recent we lie to the client that the token was refreshed
         // This fixes multiple requests to refresh the token at once leading to users getting logged out
-        if (now - lastAccessTokenRefresh < 1000 * 60 * 3 && responseCache) {
-            event.respondWith(responseCache.clone());
+        if (cached && now - cached.time < 1000 * 60 * 3) {
+            event.respondWith(cached.response.clone());
         } else {
             const promise = new Promise<Response>(async (resolve) => {
                 const response = await fetch(event.request);
                 if (response.status === 200) {
-                    lastAccessTokenRefresh = Date.now();
-                    responseCache = response;
+                    accessTokenRefreshes.set(url, { time: Date.now(), response });
                 } else {
-                    responseCache = null;
+                    accessTokenRefreshes.delete(url);
                 }
                 resolve(response.clone());
             });
             event.respondWith(promise);
         }
     } else if (event.request.url.indexOf("/logout") !== -1) {
-        lastAccessTokenRefresh = 0;
-        responseCache = null;
+        accessTokenRefreshes.clear();
     }
 }
 
@@ -208,16 +223,21 @@ async function handleMessage(e: ExtendableMessageEvent) {
         }
 
         case MessageType.StoreSecret: {
+            const accountId = msg.account_id;
             try {
-                await storeSecretKeyInCache(msg.data as string);
+                await storeSecretKeyInCache(msg.data as string, accountId);
                 const responseMsg: Message = {
                     type: MessageType.StoreSecret,
+                    id: msg.id,
+                    account_id: accountId,
                     data: "stored"
                 };
                 e.source?.postMessage(responseMsg);
             } catch (error) {
                 const responseMsg: Message = {
                     type: MessageType.StoreSecret,
+                    id: msg.id,
+                    account_id: accountId,
                     data: `error: ${(error as Error).message}`
                 };
                 e.source?.postMessage(responseMsg);
@@ -226,19 +246,23 @@ async function handleMessage(e: ExtendableMessageEvent) {
         }
 
         case MessageType.RequestSecret: {
-            const secretKey = await getSecretKeyFromCache();
-            if (secretKey) {
-                const responseMsg: Message = {
-                    type: MessageType.RequestSecret,
-                    data: secretKey
-                };
-                e.source?.postMessage(responseMsg);
-            }
+            const secretKey = await getSecretKeyFromCache(msg.account_id);
+            const responseMsg: Message = {
+                type: MessageType.RequestSecret,
+                id: msg.id,
+                account_id: msg.account_id,
+                data: secretKey
+            };
+            e.source?.postMessage(responseMsg);
             break;
         }
 
         case MessageType.ClearSecret:
-            await clearSecretKeyFromCache();
+            await clearSecretKeyFromCache(msg.account_id);
+            break;
+
+        case MessageType.ClearAllSecrets:
+            await clearAllSecretKeysFromCache();
             break;
 
         default:

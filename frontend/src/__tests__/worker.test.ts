@@ -45,7 +45,7 @@ let handlers: Map<string, MessageHandler>;
 let postMessage: ReturnType<typeof vi.fn>;
 const keys = { id: "key-id", charger_pub: "pub", web_private: [], psk: [],
     web_address: "10.123.1.3/32", charger_address: "10.123.1.2/32", ipv6_supported: true };
-const setup: SetupMessage = { chargerID: "charger", port: 80, mtu: 1420, secret: new Uint8Array(32), debugMode: false };
+const setup: SetupMessage = { apiBase: "/api/accounts/account-id", chargerID: "charger", port: 80, mtu: 1420, secret: new Uint8Array(32), debugMode: false };
 const message = async (data: unknown) => handlers.get("message")!({ data });
 const configure = () => message({ type: MessageType.Setup, data: setup });
 
@@ -102,7 +102,8 @@ describe("worker tunnel lifecycle", () => {
     ])("enables discovery for supported firmware with saved addresses: %s", async (local, peer) => {
         vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ ...keys, web_address: local, charger_address: peer })));
         await configure();
-        expect(mocks.construct.mock.calls[0].slice(3, 6)).toEqual(["/api/ws?key_id=key-id", local, peer]);
+        expect(fetch).toHaveBeenCalledWith("/api/accounts/account-id/charger/get_key?cid=charger", expect.anything());
+        expect(mocks.construct.mock.calls[0].slice(3, 6)).toEqual(["/api/accounts/account-id/ws?key_id=key-id", local, peer]);
         expect(mocks.construct.mock.calls[0][10]).toBe(true);
         expect(mocks.construct.mock.calls[0].slice(11)).toEqual([undefined, undefined]);
         await message("connect");

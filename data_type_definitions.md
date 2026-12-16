@@ -29,11 +29,13 @@ The backend stores the ciphertext, nonce and salt, and separately applies
 Argon2 to the submitted `login_key` with a fresh server-side salt before storing
 its password hash.
 
-The browser keeps the Base64-encoded **derived `secret_key`** in the service
-worker's Cache Storage (`secret-cache-v1`, key `secret-key`), and the login salt
-in local storage (`loginSalt`). The decrypted account secret and public key are
-also held in frontend memory when needed. The service-worker cache survives
-worker restarts; it is not merely an in-memory variable. Logout clears the key.
+The browser keeps the Base64-encoded **derived `secret_key`** of every logged in
+account in the service worker's Cache Storage (`secret-cache-v1`, key
+`secret-key/ACCOUNT_UUID`). The account list in local storage (`accounts`)
+holds each account's UUID, email and login salt. The decrypted secret and public
+key of the account shown in a tab are also held in frontend memory when needed.
+The service-worker cache survives worker restarts; it is not merely an in-memory
+variable. Logging out of an account clears its key.
 
 Account display names and email addresses are stored as ordinary database text.
 Per-user device names, notes, grouping names and authorization-token names are

@@ -168,7 +168,12 @@ export const de ={
         "chargers": "Geräte",
         "logout": "Ausloggen",
         "token": "Token",
-        "close": "Schließen"
+        "close": "Schließen",
+        "account_settings": "Kontoeinstellungen",
+        "add_account": "Konto hinzufügen",
+        "logout_all_accounts": "Aus allen Konten ausloggen",
+        "sign_in_again": "Erneut anmelden",
+        "switch_to": "Zu {{email}} wechseln"
     },
     "register": {
         "register": "Registrieren",

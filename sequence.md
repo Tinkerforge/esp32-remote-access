@@ -53,22 +53,42 @@ sequenceDiagram
     participant SW as Service worker
     Browser->>Backend: GET /api/auth/get_login_salt?email=...
     Backend-->>Browser: Stored salt (or synthetic salt for unknown email)
-    Note over Browser: login_key = Argon2id(password, login_salt)<br/>Store loginSalt in local storage
-    Browser->>Backend: POST /api/auth/login {email, login_key}
+    Note over Browser: login_key = Argon2id(password, login_salt)
+    Browser->>Backend: POST /api/auth/account_login {email, login_key}
     Note over Backend: Require verified account and validate login-key hash<br/>Create refresh-token database record
-    Backend-->>Browser: Set access_token and refresh_token cookies
-    Browser->>Backend: GET /api/user/get_secret
+    Backend-->>Browser: Account UUID, account-scoped access and refresh cookies
+    Browser->>Backend: GET /api/accounts/UUID/user/get_secret
     Backend-->>Browser: Encrypted secret, secret_salt, secret_nonce
     Note over Browser: Derive secret_key from password and secret_salt
-    Browser->>SW: Store Base64 secret_key in Cache Storage
+    Browser->>SW: Store Base64 secret_key for the account in Cache Storage
+    Note over Browser: Add the account with its login salt to local storage<br/>Reload the page with the new account selected
     Note over Browser: Decrypt account secret when needed<br/>Derive its public key locally
 ```
 
 The access JWT lasts **6 minutes** and contains the user UUID in `sub`. The
 refresh JWT lasts **60 days** and contains the refresh-token record UUID in
-`sub`. Both cookies use `Secure`, `HttpOnly`, `SameSite=Strict`, path `/` and an
-appended `Partitioned` attribute. The plaintext password is not submitted to the
+`sub`. Both cookies use `Secure`, `HttpOnly`, `SameSite=Strict` and an appended
+`Partitioned` attribute. The plaintext password is not submitted to the
 backend.
+
+### Multiple accounts
+
+A browser can be logged in to several accounts at once. Account sessions use the
+`account_access_token` and `account_refresh_token` cookies with path
+`/api/accounts/ACCOUNT_UUID`, so the browser only sends an account's cookies to
+that account's routes. Authenticated routes, including both WebSockets, are also
+available below that path. The backend rejects tokens of other accounts there.
+
+Each tab shows one account, stored in session storage. New tabs open the account
+used last. Switching accounts reloads the page, so a tab never mixes decrypted
+secrets, device lists or tunnels of different accounts. Tabs synchronize added,
+removed and updated accounts through a `BroadcastChannel`. An account whose
+refresh session expired stays in the account list until its user signs in again.
+
+`POST /api/auth/login` still issues site-wide `access_token` and
+`refresh_token` cookies with path `/` for older clients. On startup the
+frontend exchanges such a session for an account session using
+`POST /api/auth/migrate_session` and moves the stored secret key to the account.
 
 ## Refresh and logout
 
@@ -77,27 +97,28 @@ sequenceDiagram
     participant Browser
     participant Backend
     participant DB as PostgreSQL
-    Browser->>Backend: GET /api/auth/jwt_refresh with refresh_token
+    Browser->>Backend: GET /api/accounts/UUID/auth/jwt_refresh with account_refresh_token
     Backend->>DB: Look up refresh-token record
-    alt Signature, expiration and stored session are valid
+    alt Signature, expiration and stored session of this account are valid
         Backend->>DB: Delete old record and create new refresh record
-        Backend-->>Browser: New access_token and refresh_token cookies
+        Backend-->>Browser: New account_access_token and account_refresh_token cookies
     else Token/session is invalid
         Backend-->>Browser: Error response and cookie removals
     end
-    Browser->>Backend: GET /api/user/logout?logout_all=false (access JWT required)
+    Browser->>Backend: GET /api/accounts/UUID/user/logout?logout_all=false (access JWT required)
     Backend->>DB: Delete current refresh record if supplied
     Backend-->>Browser: Expire both cookies
-    Note over Browser: Clear secret-key cache and frontend secret<br/>Remove local login salt and notify other tabs
+    Note over Browser: Clear the account's secret-key cache entry and frontend secret<br/>Remove the account and notify other tabs<br/>Show another logged in account or the login page
 ```
 
 `logout_all=true` deletes all refresh records for the user. Access JWTs are
 validated without a session-table lookup, so deleting refresh records alone does
 not immediately revoke already issued access JWTs on other clients.
 
-The frontend refreshes at a randomized interval of 3–5 minutes and retries API
-requests after a 401. Browser Web Locks coordinate refresh calls; the service
-worker can reuse a successful refresh response for three minutes.
+The frontend refreshes the session of the account shown in a tab at a
+randomized interval of 3–5 minutes and retries API requests after a 401. Browser
+Web Locks coordinate refresh calls per account; the service worker can reuse a
+successful refresh response of an account for three minutes.
 
 ## Register a device
 

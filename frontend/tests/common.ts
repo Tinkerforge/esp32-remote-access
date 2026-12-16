@@ -73,13 +73,28 @@ export async function login(page: Page, email: string, password: string) {
   await loginForm.getByLabel('Email-address', { exact: true }).fill(email);
   await loginForm.getByLabel('Password', { exact: true }).fill(password);
   const [response] = await Promise.all([
+    // Releases before multi-account support use /api/auth/login. The release upgrade smoke test logs in to those.
     page.waitForResponse((resp) =>
-      new URL(resp.url()).pathname === '/api/auth/login' && resp.request().method() === 'POST'
+      ['/api/auth/account_login', '/api/auth/login'].includes(new URL(resp.url()).pathname) && resp.request().method() === 'POST'
     ),
     loginForm.getByRole('button', { name: 'Login', exact: true }).click(),
   ]);
   expect(response.status()).toBe(200);
-  await expect(page.getByRole('button', { name: 'Logout', exact: true })).toBeVisible();
+  await expect(accountMenu(page).or(page.getByRole('button', { name: 'Logout', exact: true }))).toBeVisible();
+}
+
+export function accountMenu(page: Page) {
+  return page.locator('#account-menu');
+}
+
+export async function openAccountSettings(page: Page) {
+  await accountMenu(page).click();
+  await page.getByRole('link', { name: 'Account settings', exact: true }).click();
+}
+
+export async function logoutFromMenu(page: Page) {
+  await accountMenu(page).click();
+  await page.getByRole('button', { name: 'Logout', exact: true }).click();
 }
 
 export async function connectToChargerRemotely(page: Page, timeout: number) {

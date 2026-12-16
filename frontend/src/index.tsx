@@ -49,6 +49,7 @@ import "./styles/main.scss";
 import { docs } from "links";
 import { useEffect, useState } from "preact/hooks";
 import { LocalDevices } from "./components/LocalDevices";
+import { AddAccountModal } from "./components/AccountSwitcher";
 
 if (isDebugMode.value) {
     addEventListener("unhandledrejection", (event) => {
@@ -281,6 +282,7 @@ export function App() {
                             </Router>
                         </LocationProvider>
                     </Col>
+                    <AddAccountModal />
                     { Median.isNativeApp() ? <></> : <Footer /> }
                     { import.meta.env?.MODE === 'test' ? null : persistModal }
                 </>

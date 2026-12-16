@@ -17,10 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use actix_web::{
-    cookie::{time::Duration, Cookie},
-    get, web, HttpRequest, HttpResponse, Responder,
-};
+use actix_web::{get, web, HttpRequest, Responder};
 use db_connector::models::refresh_tokens::RefreshToken;
 use diesel::{result::Error::NotFound, BelongingToDsl};
 use diesel_async::RunQueryDsl as _;
@@ -30,6 +27,7 @@ use utoipa::IntoParams;
 use crate::{
     error::Error,
     middleware::get_token,
+    models::session_scope::{response_with_cookies, SessionScope},
     routes::{
         auth::jwt_refresh::{delete_refresh_token, extract_token},
         user::get_user,
@@ -63,28 +61,15 @@ pub async fn logout(
     state: web::Data<AppState>,
     user_id: crate::models::uuid::Uuid,
 ) -> actix_web::Result<impl Responder> {
+    let scope = SessionScope::from_request(&req)?;
     if query.logout_all {
         delete_all_refresh_tokens(user_id.into(), &state).await?;
-    } else if let Some(token) = get_token(&req, "refresh_token") {
+    } else if let Some(token) = get_token(&req, scope.refresh_cookie_name()) {
         let (token, _) = extract_token(token, &state.jwt_secret)?;
         delete_refresh_token(token, &state).await?;
     }
 
-    let access_token = Cookie::build("access_token", "")
-        .path("/")
-        .max_age(Duration::new(-1, 0))
-        .http_only(true)
-        .finish();
-    let refresh_token = Cookie::build("refresh_token", "")
-        .path("/")
-        .max_age(Duration::new(-1, 0))
-        .http_only(true)
-        .finish();
-
-    Ok(HttpResponse::Ok()
-        .cookie(access_token)
-        .cookie(refresh_token)
-        .body(""))
+    Ok(response_with_cookies(scope.removal_cookies()).body(""))
 }
 
 pub async fn delete_all_refresh_tokens(

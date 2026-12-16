@@ -9,6 +9,17 @@ import { Base64 } from "js-base64";
 import { Message, MessageType } from "./types";
 import Median from "median-js-bridge";
 import { reloadPage } from "./navigation";
+import {
+    accountApiBase,
+    accounts,
+    activeAccount,
+    addAccount,
+    API_BASE,
+    expireAccount,
+    loadAccounts,
+    onAccountEvent,
+    switchAccount,
+} from "./accounts";
 
 export function is_warp_app(): boolean {
     return /warpapp-(android|ios)/.test(navigator.userAgent);
@@ -19,7 +30,7 @@ export function is_seb_app(): boolean {
 }
 
 export async function get_salt() {
-    const {data, response} = await fetchClient.GET("/auth/generate_salt");
+    const {data, response} = await publicClient.GET("/auth/generate_salt");
     if (response.status !== 200) {
         throw `Failed to get new salt with ${response.status}: ${await response.text()}`;
     }
@@ -28,7 +39,7 @@ export async function get_salt() {
 }
 
 export async function get_salt_for_user(email: string) {
-    const {data, error} = await fetchClient.GET("/auth/get_login_salt", {params: {query: {email}}});
+    const {data, error} = await publicClient.GET("/auth/get_login_salt", {params: {query: {email}}});
     if (error || !data) {
         throw `Failed to get login_salt for user ${email}: ${error}`;
     }
@@ -75,27 +86,118 @@ export enum AppState {
 
 export const loggedIn = signal(AppState.Loading);
 
-export const BACKEND = "/api";
+export const BACKEND = API_BASE;
 export const FRONTEND_URL = location.origin;
 
-let auth_already_failed = false;
-export const fetchClient = createClient<paths>({baseUrl: BACKEND});
-const AuthMiddleware: Middleware = {
-    async onResponse({request, response}) {
-        // Ingnore jwt refresh route since it will cause a deadlock when failing
-        if (request.url.indexOf("/jwt_refresh") !== -1) {
-            return undefined;
-        }
+const failedAccounts = new Set<string>();
 
-        if (response.status === 401 && !auth_already_failed) {
-            await refresh_access_token();
-            return await fetch(request);
-        }
+export const publicClient = createClient<paths>({baseUrl: BACKEND});
+
+export function createAccountClient(accountId: string) {
+    const client = createClient<paths>({baseUrl: accountApiBase(accountId)});
+    const authMiddleware: Middleware = {
+        async onResponse({request, response}) {
+            // Ingnore jwt refresh route since it will cause a deadlock when failing
+            if (request.url.indexOf("/jwt_refresh") !== -1) {
+                return undefined;
+            }
+
+            if (response.status === 401 && !failedAccounts.has(accountId)) {
+                if (accountId === activeAccount?.id) {
+                    await refresh_access_token();
+                } else {
+                    await refreshAccountSession(client, accountId);
+                }
+                return await fetch(request);
+            }
             return response;
+        }
+    };
+    client.use(authMiddleware);
+    return client;
+}
 
+// Bound to the account of this tab. Without an account only public routes are used.
+export const fetchClient = activeAccount ? createAccountClient(activeAccount.id) : publicClient;
+
+async function refreshAccountSession(client: typeof fetchClient, accountId: string) {
+    const resp = await window.navigator.locks.request(`refreshLock:${accountId}`, async () => {
+        return await client.GET("/auth/jwt_refresh", {credentials: "same-origin"});
+    });
+    if (resp.error && resp.response.status !== 502) {
+        failedAccounts.add(accountId);
+        expireAccount(accountId);
+        await clearSecretKeyFromServiceWorker(accountId);
+    }
+    return resp;
+}
+
+// Show another logged in account or the login page if there is none.
+export function leaveAccount() {
+    const next = accounts.value.find((account) => account.id !== activeAccount?.id && !account.expired);
+    if (next) {
+        switchAccount(next.id);
+    } else {
+        loggedIn.value = AppState.LoggedOut;
     }
 }
-fetchClient.use(AuthMiddleware);
+
+const LEGACY_LOGIN_SALT_KEY = "loginSalt";
+
+// Remove the session data from before multi-account support.
+export async function clearLegacySession() {
+    localStorage.removeItem(LEGACY_LOGIN_SALT_KEY);
+    await clearSecretKeyFromServiceWorker();
+}
+
+// Convert a session from before multi-account support into an account.
+// Returns true when the page is reloaded into the migrated account.
+async function migrateLegacySession(): Promise<boolean> {
+    if (activeAccount || !localStorage.getItem(LEGACY_LOGIN_SALT_KEY)) {
+        return false;
+    }
+
+    let migratedAccount: string | null = null;
+    await window.navigator.locks.request("accountMigration", async () => {
+        const loginSalt = localStorage.getItem(LEGACY_LOGIN_SALT_KEY);
+        if (!loginSalt) {
+            // Another tab already migrated the session.
+            migratedAccount = loadAccounts().find((account) => !account.expired)?.id ?? null;
+            return;
+        }
+
+        // Read the key before consuming the session. An outdated service worker does not answer
+        // and the migration is retried on the next load.
+        const secretKey = await getSecretKeyFromServiceWorker().catch(() => undefined);
+        if (secretKey === undefined) {
+            return;
+        }
+        if (!secretKey) {
+            await clearLegacySession();
+            return;
+        }
+
+        const {data, response} = await publicClient.POST("/auth/migrate_session", {credentials: "same-origin"});
+        if (!data) {
+            if (response.status === 401) {
+                await clearLegacySession();
+            }
+            return;
+        }
+
+        const {data: user} = await createAccountClient(data.id).GET("/user/me", {credentials: "same-origin"});
+        await storeSecretKeyInServiceWorker(data.id, secretKey);
+        addAccount({id: data.id, email: user?.email ?? "", loginSalt});
+        await clearLegacySession();
+        migratedAccount = data.id;
+    });
+
+    if (migratedAccount) {
+        switchAccount(migratedAccount, window.location.pathname + window.location.search);
+        return true;
+    }
+    return false;
+}
 
 export async function refresh_access_token() {
     if (window.location.pathname === "/recovery") {
@@ -104,36 +206,44 @@ export async function refresh_access_token() {
     }
 
     try {
-        const {error, response} = await window.navigator.locks.request("refreshLock", async () => {
-            const resp = await fetchClient.GET("/auth/jwt_refresh", {credentials: "same-origin"});
-            return resp;
-        });
+        if (await migrateLegacySession()) {
+            return;
+        }
+    } catch (e) {
+        console.error("Failed to migrate session:", e);
+    }
+
+    const account = activeAccount;
+    if (!account) {
+        loggedIn.value = AppState.LoggedOut;
+        return;
+    }
+
+    try {
+        const {error, response} = await refreshAccountSession(fetchClient, account.id);
 
         if (!error || response.status === 502) {
-            const hasLoginSalt = localStorage.getItem("loginSalt");
-            const hasSecret = await getSecretKeyFromServiceWorker();
-            if (!hasLoginSalt || !hasSecret) {
+            const hasSecret = await getSecretKeyFromServiceWorker(account.id);
+            if (!hasSecret) {
                 logout(false);
+                return;
             }
             loggedIn.value = AppState.LoggedIn;
         } else {
-            auth_already_failed = true;
             resetSecret();
-            localStorage.removeItem("loginSalt");
-            await clearSecretKeyFromServiceWorker();
-            loggedIn.value = AppState.LoggedOut;
+            leaveAccount();
         }
     } catch (e) {
         //This means we are logged in but the refresh failed
         console.log("Failed to refresh access token:", e);
-        const hasLoginSalt = localStorage.getItem("loginSalt");
         let hasSecret = null;
         try {
-            hasSecret = await getSecretKeyFromServiceWorker();
+            hasSecret = await getSecretKeyFromServiceWorker(account.id);
         } catch {
             logout(false);
+            return;
         }
-        if (hasLoginSalt && hasSecret) {
+        if (hasSecret) {
             loggedIn.value = AppState.LoggedIn;
         } else {
             logout(false);
@@ -145,36 +255,36 @@ export async function refresh_access_token() {
 export let secret: Uint8Array | null = null;
 export let pub_key: Uint8Array | null = null;
 
-let storeSecretKeyPromise: Promise<void> | null = null;
-export async function storeSecretKeyInServiceWorker(secretKey: string): Promise<void> {
-    if (storeSecretKeyPromise) {
-        return storeSecretKeyPromise;
+const storeSecretKeyPromises = new Map<string, Promise<void>>();
+export async function storeSecretKeyInServiceWorker(accountId: string, secretKey: string): Promise<void> {
+    const pending = storeSecretKeyPromises.get(accountId);
+    if (pending) {
+        return pending;
     }
 
-    storeSecretKeyPromise = new Promise(async (resolve, reject) => {
+    const promise = new Promise<void>(async (resolve, reject) => {
         // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
         //  null for an entire browser session
         const controller = await navigator.serviceWorker.ready;
+        const id = crypto.randomUUID();
 
         const timeout = setTimeout(() => {
             console.error("Service Worker: Failed to store secretKey within timeout. Retrying...");
-            storeSecretKeyPromise = null;
+            navigator.serviceWorker.removeEventListener('message', handleMessage);
+            storeSecretKeyPromises.delete(accountId);
             reject("Timeout waiting for storing secretKey in Service Worker");
         }, 5000);
 
         const handleMessage = (event: MessageEvent) => {
             const msg = event.data as Message;
-            if (msg.type === MessageType.StoreSecret) {
+            if (msg.type === MessageType.StoreSecret && msg.id === id) {
+                clearTimeout(timeout);
+                navigator.serviceWorker.removeEventListener('message', handleMessage);
+                storeSecretKeyPromises.delete(accountId);
                 if (msg.data !== "stored") {
-                    clearTimeout(timeout);
-                    navigator.serviceWorker.removeEventListener('message', handleMessage);
-                    storeSecretKeyPromise = null;
                     reject(`Failed to store secretKey in Service Worker: ${msg.data}`);
                     return;
                 }
-                clearTimeout(timeout);
-                navigator.serviceWorker.removeEventListener('message', handleMessage);
-                storeSecretKeyPromise = null;
                 resolve();
             }
         };
@@ -183,40 +293,54 @@ export async function storeSecretKeyInServiceWorker(secretKey: string): Promise<
 
         const msg: Message = {
             type: MessageType.StoreSecret,
-            data: secretKey
+            id,
+            account_id: accountId,
+            data: secretKey,
         };
         controller.active?.postMessage(msg);
     });
+    storeSecretKeyPromises.set(accountId, promise);
 
-    return storeSecretKeyPromise;
+    return promise;
 }
 
-let secretKeyPromise: Promise<string> | null = null;
-export async function getSecretKeyFromServiceWorker(): Promise<string> {
-    if (secretKeyPromise) {
-        return secretKeyPromise;
+const secretKeyPromises = new Map<string | undefined, Promise<string | null>>();
+// Without an account the key from before multi-account support is returned.
+export async function getSecretKeyFromServiceWorker(accountId?: string): Promise<string | null> {
+    const pending = secretKeyPromises.get(accountId);
+    if (pending) {
+        return pending;
     }
 
-    secretKeyPromise = new Promise(async (resolve, reject) => {
+    const promise = new Promise<string | null>(async (resolve, reject) => {
         // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
         //  null for an entire browser session
         const controller = await navigator.serviceWorker.ready;
+        const id = crypto.randomUUID();
+
+        const forgetPromise = () => {
+            if (secretKeyPromises.get(accountId) === promise) {
+                secretKeyPromises.delete(accountId);
+            }
+        };
 
         const timeout = setTimeout(async () => {
             console.error("Service Worker: Failed to get secretKey within timeout.");
+            forgetPromise();
+            // While the native app sleeps the answer can arrive late, so keep listening for it.
             if (!appSleeps || !Median.isNativeApp()) {
+                navigator.serviceWorker.removeEventListener('message', handleMessage);
                 reject("Timeout waiting for secretKey from Service Worker");
             }
-            secretKeyPromise = null;
         }, 5000);
 
         const handleMessage = (event: MessageEvent) => {
             const msg = event.data as Message;
-            if (msg.type === MessageType.RequestSecret) {
+            if (msg.type === MessageType.RequestSecret && msg.id === id) {
                 clearTimeout(timeout);
                 navigator.serviceWorker.removeEventListener('message', handleMessage);
-                secretKeyPromise = null;
-                resolve(msg.data as string);
+                forgetPromise();
+                resolve(msg.data as string | null);
             }
         };
 
@@ -224,18 +348,32 @@ export async function getSecretKeyFromServiceWorker(): Promise<string> {
 
         const requestMsg: Message = {
             type: MessageType.RequestSecret,
+            id,
+            account_id: accountId,
             data: null
         };
         controller.active?.postMessage(requestMsg);
     });
+    secretKeyPromises.set(accountId, promise);
 
-    return secretKeyPromise;
+    return promise;
 }
 
-export async function clearSecretKeyFromServiceWorker(): Promise<void> {
+// Without an account the key from before multi-account support is removed.
+export async function clearSecretKeyFromServiceWorker(accountId?: string): Promise<void> {
     const controller = await navigator.serviceWorker.ready;
     const msg: Message = {
         type: MessageType.ClearSecret,
+        account_id: accountId,
+        data: null
+    };
+    controller.active?.postMessage(msg);
+}
+
+export async function clearAllSecretKeysFromServiceWorker(): Promise<void> {
+    const controller = await navigator.serviceWorker.ready;
+    const msg: Message = {
+        type: MessageType.ClearAllSecrets,
         data: null
     };
     controller.active?.postMessage(msg);
@@ -251,7 +389,7 @@ export async function get_decrypted_secret() {
         showAlert(t("chargers.loading_secret_failed", {status, response: error}), "danger");
         return;
     }
-    const encoded_key = await getSecretKeyFromServiceWorker();
+    const encoded_key = activeAccount ? await getSecretKeyFromServiceWorker(activeAccount.id) : null;
     if (!encoded_key) {
         showAlert(t("chargers.loading_secret_failed", {status: 'no_key', response: 'No secretKey in service worker cache'}), "danger");
         return;
@@ -261,11 +399,10 @@ export async function get_decrypted_secret() {
     pub_key = secret ? sodium.crypto_scalarmult_base(secret) : null;
 }
 
+// Forget the decrypted secret of this tab. The key stored in the service worker is kept.
 export function resetSecret() {
     secret = null;
     pub_key = null;
-    // Also clear the secret from service worker cache
-    clearSecretKeyFromServiceWorker().catch((e: unknown) => console.warn("Failed to clear secret from service worker:", e));
 }
 
 export const isDebugMode = signal(false);
@@ -292,16 +429,23 @@ setInterval(() => {
     lastAlive = now;
 }, 2000);
 
-// Broadcast channel to sync the app state between tabs
-export const bc = new BroadcastChannel("sync");
-bc.onmessage = (event) => {
-    switch (event.data) {
-        case "login":
-            reloadPage();
+// Sync the app state between tabs
+onAccountEvent((event) => {
+    switch (event.type) {
+        case "account-added":
+            if (!activeAccount || loggedIn.value === AppState.LoggedOut) {
+                reloadPage();
+            }
             break;
-        case "logout":
+        case "account-removed":
+            if (event.accountId === activeAccount?.id) {
+                resetSecret();
+                leaveAccount();
+            }
+            break;
+        case "logout-all":
             resetSecret();
             loggedIn.value = AppState.LoggedOut;
             break;
     }
-}
+});

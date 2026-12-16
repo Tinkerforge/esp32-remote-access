@@ -2,6 +2,13 @@ import { render, fireEvent, waitFor, screen } from '@testing-library/preact';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 import { Login } from '../Login';
+import { addAccount, switchAccount } from '../../accounts';
+
+vi.mock('../../accounts', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../accounts')>(),
+  addAccount: vi.fn(),
+  switchAccount: vi.fn(),
+}));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -15,6 +22,8 @@ describe('Login Component', () => {
   let mockUtils: any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let mockAlert: any;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let accountClient: any;
 
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -25,12 +34,13 @@ describe('Login Component', () => {
     // default happy path mocks
     mockUtils.get_salt_for_user.mockResolvedValue(new Uint8Array([1, 2, 3]));
     mockUtils.generate_hash.mockResolvedValue(new Uint8Array([9, 10, 11]));
-    mockUtils.fetchClient.POST.mockResolvedValue({ response: { status: 200 }, error: null });
-    mockUtils.fetchClient.GET.mockResolvedValue({
-      data: { secret_salt: [5, 6, 7] },
-      response: { status: 200 },
-      error: null,
-    });
+    mockUtils.publicClient.POST.mockResolvedValue({ data: { id: 'account-id' }, response: { status: 200 }, error: null });
+    accountClient = {
+      GET: vi.fn(async (path: string) => path === '/user/me'
+        ? { data: { email: 'user@example.com' }, response: { status: 200 } }
+        : { data: { secret_salt: [5, 6, 7] }, response: { status: 200 }, error: null }),
+    };
+    mockUtils.createAccountClient.mockReturnValue(accountClient);
   });
 
   function fillAndSubmit(email = 'user@example.com', password = 'ValidPass123!') {
@@ -55,14 +65,14 @@ describe('Login Component', () => {
     fillAndSubmit();
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(screen.getByRole('textbox', { name: 'email' })).toHaveClass('invalid');
       expect(screen.queryByTestId('resend-verification')).toBeNull();
     });
   });
 
   it('prompts unverified users to resend and sends verification for the submitted account', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValueOnce({ response: { status: 403 }, error: 'Not verified' });
+    mockUtils.publicClient.POST.mockResolvedValueOnce({ response: { status: 403 }, error: 'Not verified' });
     fillAndSubmit();
 
     await waitFor(() => {
@@ -72,15 +82,15 @@ describe('Login Component', () => {
         'login',
         'login.verify_before_login_heading'
       );
-      expect(mockUtils.fetchClient.GET).not.toHaveBeenCalled();
+      expect(mockUtils.createAccountClient).not.toHaveBeenCalled();
       expect(screen.getByRole('button', { name: 'register.resend_verification' })).toBeTruthy();
     });
-    expect(mockUtils.fetchClient.POST).toHaveBeenCalledTimes(1);
+    expect(mockUtils.publicClient.POST).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'register.resend_verification' }));
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).toHaveBeenLastCalledWith('/auth/resend_verification', {
+      expect(mockUtils.publicClient.POST).toHaveBeenLastCalledWith('/auth/resend_verification', {
         body: { email: 'user@example.com' },
         headers: { 'X-Lang': 'en' },
       });
@@ -90,7 +100,7 @@ describe('Login Component', () => {
   });
 
   it('allows retrying a failed verification resend from login', async () => {
-    mockUtils.fetchClient.POST
+    mockUtils.publicClient.POST
       .mockResolvedValueOnce({ response: { status: 403 }, error: 'Not verified' })
       .mockResolvedValueOnce({ response: { status: 500 }, error: 'Failed' });
     fillAndSubmit();
@@ -107,7 +117,7 @@ describe('Login Component', () => {
   });
 
   it('hides the resend option when the login email changes', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValueOnce({ response: { status: 403 }, error: 'Not verified' });
+    mockUtils.publicClient.POST.mockResolvedValueOnce({ response: { status: 403 }, error: 'Not verified' });
     fillAndSubmit();
 
     await screen.findByRole('button', { name: 'register.resend_verification' });
@@ -121,7 +131,7 @@ describe('Login Component', () => {
   });
 
   it('marks credentials wrong when POST returns error', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValue({ response: { status: 500 }, error: 'err' });
+    mockUtils.publicClient.POST.mockResolvedValue({ response: { status: 500 }, error: 'err' });
     fillAndSubmit();
 
     await waitFor(() => {
@@ -131,7 +141,7 @@ describe('Login Component', () => {
   });
 
   it('alerts when secret retrieval fails (non-200)', async () => {
-    mockUtils.fetchClient.GET.mockResolvedValue({
+    accountClient.GET.mockResolvedValue({
       data: null,
       response: { status: 500 },
       error: 'boom',
@@ -144,18 +154,30 @@ describe('Login Component', () => {
         'danger'
       );
     });
+    expect(addAccount).not.toHaveBeenCalled();
+    expect(switchAccount).not.toHaveBeenCalled();
   });
 
-  it('successful login flow stores key, updates state and posts broadcast', async () => {
+  it('successful login stores the account and switches to it', async () => {
     fillAndSubmit();
 
     await waitFor(() => {
-      expect(window.localStorage.setItem).toHaveBeenCalledWith('loginSalt', 'encoded');
-      expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2);
-      expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('encoded');
-      expect(mockUtils.loggedIn.value).toBe(mockUtils.AppState.LoggedIn);
-      expect(mockUtils.bc.postMessage).toHaveBeenCalledWith('login');
+      expect(switchAccount).toHaveBeenCalledWith('account-id', '/');
     });
+    expect(mockUtils.publicClient.POST).toHaveBeenCalledWith('/auth/account_login', {
+      body: { email: 'user@example.com', login_key: [9, 10, 11] },
+      credentials: 'same-origin',
+    });
+    expect(mockUtils.createAccountClient).toHaveBeenCalledWith('account-id');
+    expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2);
+    expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('account-id', 'encoded');
+    expect(mockUtils.clearLegacySession).toHaveBeenCalled();
+    expect(addAccount).toHaveBeenCalledWith({ id: 'account-id', email: 'user@example.com', loginSalt: 'encoded' });
+  });
+
+  it('prefills the email of an account that needs to sign in again', () => {
+    render(<Login email="expired@example.com" />);
+    expect(screen.getByRole('textbox', { name: 'email' })).toHaveValue('expired@example.com');
   });
 
   it('opens and submits password recovery modal success', async () => {
@@ -163,7 +185,7 @@ describe('Login Component', () => {
     fireEvent.click(screen.getByText('password_recovery'));
     expect(screen.getByTestId('modal')).toBeTruthy();
 
-    mockUtils.fetchClient.GET.mockResolvedValueOnce({ response: { status: 200 } });
+    mockUtils.publicClient.GET.mockResolvedValueOnce({ response: { status: 200 } });
     const emailInput = screen
       .getAllByRole('textbox', { name: 'email' })
       .find((i) => (i as HTMLInputElement).id === 'startRecoveryEmail');
@@ -188,7 +210,7 @@ describe('Login Component', () => {
     fireEvent.click(screen.getByText('password_recovery'));
     expect(screen.getByTestId('modal')).toBeTruthy();
 
-    mockUtils.fetchClient.GET.mockResolvedValueOnce({
+    mockUtils.publicClient.GET.mockResolvedValueOnce({
       response: { status: 500 },
       error: 'fail',
     });

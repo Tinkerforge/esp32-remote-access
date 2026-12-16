@@ -168,7 +168,12 @@ export const en = {
         "chargers": "Devices",
         "logout": "Logout",
         "token": "Token",
-        "close": "Close"
+        "close": "Close",
+        "account_settings": "Account settings",
+        "add_account": "Add account",
+        "logout_all_accounts": "Logout from all accounts",
+        "sign_in_again": "Sign in again",
+        "switch_to": "Switch to {{email}}"
     },
     "register": {
         "register": "Register",

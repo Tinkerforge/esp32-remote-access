@@ -1,6 +1,6 @@
 import { useState } from 'preact/hooks';
 import { Button, Alert, Spinner } from 'react-bootstrap';
-import { fetchClient } from '../utils';
+import { publicClient } from '../utils';
 import { useTranslation } from 'react-i18next';
 
 interface Props { email: string; }
@@ -15,7 +15,7 @@ export function ResendVerification(props: Props) {
         if (sending) return;
         setSending(true);
         setError(null);
-        const { response } = await fetchClient.POST('/auth/resend_verification', { body: { email: props.email }, headers: { 'X-Lang': i18n.language }});
+        const { response } = await publicClient.POST('/auth/resend_verification', { body: { email: props.email }, headers: { 'X-Lang': i18n.language }});
         if (response.status === 200) {
             setDone(true);
         } else {

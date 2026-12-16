@@ -79,6 +79,8 @@ async fn main() {
     #[openapi(
         paths(
             routes::auth::login::login,
+            routes::auth::login::account_login,
+            routes::auth::migrate_session::migrate_session,
             routes::auth::register::register,
             routes::auth::verify::verify,
             routes::auth::generate_salt::generate_salt,
@@ -120,6 +122,7 @@ async fn main() {
         ),
         components(schemas(
             routes::auth::login::LoginSchema,
+            routes::auth::login::AccountSessionResponse,
             routes::auth::register::RegisterSchema,
             routes::auth::recovery::RecoverySchema,
             routes::auth::resend_verification::ResendSchema,

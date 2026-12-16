@@ -5,6 +5,7 @@ import { showAlert } from "../components/Alert";
 import { Base64 } from "js-base64";
 import { Component } from "preact";
 import { fetchClient, get_decrypted_secret, pub_key, secret } from "../utils";
+import { activeApiBase } from "../accounts";
 import { Button, Container, Spinner } from "react-bootstrap";
 import i18n from "../i18n";
 import { useLocation } from "preact-iso";
@@ -109,7 +110,7 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
         );
 
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${protocol}//${window.location.host}/api/charger/get_devices`;
+        const wsUrl = `${protocol}//${window.location.host}${activeApiBase}/charger/get_devices`;
 
         try {
             const ws = new WebSocket(wsUrl);

@@ -1,7 +1,7 @@
 import { Component } from "preact";
 import { Button, Form } from "react-bootstrap";
 import { showAlert } from "./Alert";
-import { fetchClient, generate_hash, generate_random_bytes, get_salt } from "../utils";
+import { publicClient, generate_hash, generate_random_bytes, get_salt } from "../utils";
 import sodium from "libsodium-wrappers";
 import { Trans, useTranslation } from "react-i18next";
 import i18n from "../i18n";
@@ -191,7 +191,7 @@ export class Register extends Component<Record<string, never>, RegisterState> {
             secret_salt: [].slice.call(combined_secret_salt),
         }
 
-        const {response, error} = await fetchClient.POST("/auth/register",
+        const {response, error} = await publicClient.POST("/auth/register",
             {
                 body: login_data,
                 headers: {

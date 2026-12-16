@@ -8,10 +8,13 @@ export enum MessageType {
     StoreSecret,
     RequestSecret,
     ClearSecret,
+    ClearAllSecrets,
 }
 
 export interface Message {
     receiver_id?: string,
+    // Secret messages without an account refer to the key from before multi-account support.
+    account_id?: string,
     type: MessageType,
     id?: string,
     data: FetchMessage | ResponseMessage | SetupMessage | ErrorMessage | Uint8Array | string | null
@@ -32,6 +35,7 @@ export interface ResponseMessage {
 }
 
 export interface SetupMessage {
+    apiBase: string,
     chargerID: string,
     port: number,
     secret: Uint8Array,

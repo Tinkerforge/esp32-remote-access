@@ -23,7 +23,6 @@ import sodium from "libsodium-wrappers";
 
 declare const self: DedicatedWorkerGlobalScope;
 
-const tunnel_url = `/api/ws?key_id=`;
 let wgClient: Client | undefined;
 let setup_data: SetupMessage;
 let connectionGeneration = 0;
@@ -258,7 +257,7 @@ async function start_connection(setup_data: SetupMessage, deadline = Date.now() 
     setupAbort = controller;
     const timeout = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
     let keys: ChargerKeys;
-    const url = `/api/charger/get_key?cid=${setup_data.chargerID}`;
+    const url = `${setup_data.apiBase}/charger/get_key?cid=${setup_data.chargerID}`;
     try {
         const resp = await fetch(url, { credentials: "same-origin", signal: controller.signal });
         if (generation !== connectionGeneration) return;
@@ -309,7 +308,7 @@ async function start_connection(setup_data: SetupMessage, deadline = Date.now() 
         decrypted_keys.web_private_string,
         keys.charger_pub,
         decrypted_keys.psk,
-        tunnel_url + keys.id,
+        `${setup_data.apiBase}/ws?key_id=${keys.id}`,
         localAddress,
         chargerAddress,
         setup_data.port,

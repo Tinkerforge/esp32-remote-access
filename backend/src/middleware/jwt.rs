@@ -27,7 +27,10 @@ use futures_util::future::LocalBoxFuture;
 use jsonwebtoken::{decode, DecodingKey, Validation};
 use std::future::{ready, Ready};
 
-use crate::{models::token_claims::TokenClaims, AppState};
+use crate::{
+    models::{session_scope::SessionScope, token_claims::TokenClaims},
+    AppState,
+};
 
 use super::get_token;
 
@@ -91,7 +94,8 @@ where
 }
 
 fn validate_token(req: &HttpRequest) -> Result<(), Error> {
-    let token = match get_token(req, "access_token") {
+    let scope = SessionScope::from_request(req)?;
+    let token = match get_token(req, scope.access_cookie_name()) {
         Some(token) => token,
         None => return Err(ErrorUnauthorized("Jwt-Token is missing")),
     };
@@ -117,6 +121,10 @@ fn validate_token(req: &HttpRequest) -> Result<(), Error> {
         Ok(id) => id,
         Err(_err) => return Err(ErrorInternalServerError("")),
     };
+
+    if !scope.permits(user_id) {
+        return Err(ErrorUnauthorized("Jwt token belongs to another account"));
+    }
 
     req.extensions_mut().insert::<uuid::Uuid>(user_id);
 

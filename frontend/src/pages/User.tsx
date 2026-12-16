@@ -23,6 +23,7 @@ import { useState } from "preact/hooks";
 import { fetchClient, isDebugMode, concat_salts, generate_hash, generate_random_bytes, get_salt, get_salt_for_user } from "../utils";
 import sodium from "libsodium-wrappers";
 import { logout } from "../components/Navbar";
+import { activeAccount } from "../accounts";
 import { useTranslation } from "react-i18next";
 import { useSignal } from "@preact/signals";
 import { PasswordComponent } from "../components/PasswordComponent";
@@ -258,9 +259,8 @@ export function User() {
     const submitDeleteUser = async (e: SubmitEvent) => {
         e.preventDefault();
 
-        // loginSalt will always be set if the user is logged in
-        const loginSaltBs64 = window.localStorage.getItem("loginSalt") as string;
-        const loginSalt = Base64.toUint8Array(loginSaltBs64);
+        // The login salt is stored for every logged in account
+        const loginSalt = Base64.toUint8Array(activeAccount?.loginSalt ?? "");
         const loginKey = await generate_hash(deleteUser.password, loginSalt);
 
         const {response, error} = await fetchClient.DELETE("/user/delete", {

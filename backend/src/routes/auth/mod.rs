@@ -23,6 +23,7 @@ pub mod generate_salt;
 pub mod get_login_salt;
 pub mod jwt_refresh;
 pub mod login;
+pub mod migrate_session;
 pub mod recovery;
 pub mod register;
 pub mod resend_verification;
@@ -43,6 +44,8 @@ pub fn configure(cfg: &mut ServiceConfig) {
         .service(start_recovery::start_recovery)
         .service(recovery::recovery)
         .service(login::login)
+        .service(login::account_login)
+        .service(migrate_session::migrate_session)
         .service(service_token::service_token);
     cfg.service(scope);
 }

@@ -35,7 +35,9 @@ use actix_web::{
     web, App, HttpServer,
 };
 pub use backend::*;
-use backend::{rate_limit::IPRateLimiter, utils::get_connection};
+use backend::{
+    models::session_scope::API_PREFIX, rate_limit::IPRateLimiter, utils::get_connection,
+};
 
 use db_connector::{get_connection_pool, run_migrations};
 use futures_util::lock::Mutex;
@@ -239,7 +241,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(http_device_ratelimiter.clone())
             .app_data(general_ratelimiter.clone())
             .app_data(bridge_state.clone())
-            .service(web::scope("/api").configure(routes::configure))
+            .service(web::scope(API_PREFIX).configure(routes::configure))
             .service(
                 Files::new("/", &static_dir)
                     .index_file("index.html")

@@ -217,6 +217,7 @@ vi.mock('react-bootstrap', () => {
     h('button', { ...props, 'data-testid': 'dropdown-toggle' }, children);
   Dropdown.Menu = ({ children, ...props }: MockComponentProps) =>
     h('div', { ...props, 'data-testid': 'dropdown-menu' }, children);
+  Dropdown.Divider = () => h('hr', { 'data-testid': 'dropdown-divider' });
 
   const Nav = ({ children, className }: MockComponentProps) =>
     h('div', { className }, children);
@@ -424,7 +425,10 @@ vi.mock('react-feather', () => ({
   Monitor: () => h('span', { 'data-testid': 'monitor-icon' }),
   Plus: () => h('span', { 'data-testid': 'plus-icon' }),
   Trash2: () => h('span', { 'data-testid': 'trash-icon', className: 'feather-trash-2' }),
+  Check: () => h('span', { 'data-testid': 'check-icon' }),
   Key: () => h('span', { 'data-testid': 'key-icon' }),
+  Settings: () => h('span', { 'data-testid': 'settings-icon' }),
+  UserPlus: () => h('span', { 'data-testid': 'user-plus-icon' }),
   LogOut: () => h('span', { 'data-testid': 'logout-icon' }),
   Server: () => h('span', { 'data-testid': 'server-icon' }),
   User: () => h('span', { 'data-testid': 'user-icon' }),
@@ -494,6 +498,18 @@ vi.mock('./utils', () => ({
     PUT: vi.fn(),
     DELETE: vi.fn(),
   },
+  publicClient: {
+    GET: vi.fn(),
+    POST: vi.fn(),
+    PUT: vi.fn(),
+    DELETE: vi.fn(),
+  },
+  createAccountClient: vi.fn(() => ({
+    GET: vi.fn(),
+    POST: vi.fn(),
+    PUT: vi.fn(),
+    DELETE: vi.fn(),
+  })),
   get_decrypted_secret: vi.fn(),
   pub_key: new Uint8Array(),
   secret: new Uint8Array(),
@@ -506,10 +522,12 @@ vi.mock('./utils', () => ({
   AppState: { Loading: 0, LoggedIn: 1, LoggedOut: 2, Recovery: 3 },
   loggedIn: { value: 0 },
   storeSecretKeyInServiceWorker: vi.fn(),
-  bc: { postMessage: vi.fn() },
   isDebugMode: { value: false },
   resetSecret: vi.fn(),
+  leaveAccount: vi.fn(),
+  clearLegacySession: vi.fn().mockResolvedValue(undefined),
   clearSecretKeyFromServiceWorker: vi.fn().mockResolvedValue(undefined),
+  clearAllSecretKeysFromServiceWorker: vi.fn().mockResolvedValue(undefined),
   FRONTEND_URL: '',
   refresh_access_token: vi.fn(),
   startVersionChecking: vi.fn(),
@@ -525,6 +543,18 @@ vi.mock('./utils.js', () => ({
     PUT: vi.fn(),
     DELETE: vi.fn(),
   },
+  publicClient: {
+    GET: vi.fn(),
+    POST: vi.fn(),
+    PUT: vi.fn(),
+    DELETE: vi.fn(),
+  },
+  createAccountClient: vi.fn(() => ({
+    GET: vi.fn(),
+    POST: vi.fn(),
+    PUT: vi.fn(),
+    DELETE: vi.fn(),
+  })),
   get_decrypted_secret: vi.fn(),
   pub_key: new Uint8Array(),
   secret: new Uint8Array(),
@@ -536,10 +566,12 @@ vi.mock('./utils.js', () => ({
   AppState: { Loading: 0, LoggedIn: 1, LoggedOut: 2, Recovery: 3 },
   loggedIn: { value: 0 },
   storeSecretKeyInServiceWorker: vi.fn(),
-  bc: { postMessage: vi.fn() },
   isDebugMode: { value: false },
   resetSecret: vi.fn(),
+  leaveAccount: vi.fn(),
+  clearLegacySession: vi.fn().mockResolvedValue(undefined),
   clearSecretKeyFromServiceWorker: vi.fn().mockResolvedValue(undefined),
+  clearAllSecretKeysFromServiceWorker: vi.fn().mockResolvedValue(undefined),
   FRONTEND_URL: '',
   refresh_access_token: vi.fn(),
   startVersionChecking: vi.fn(),

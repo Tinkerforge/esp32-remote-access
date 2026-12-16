@@ -8,7 +8,7 @@ vi.mock('../Alert', () => ({
 }));
 
 vi.mock('../../utils', () => ({
-  fetchClient: {
+  publicClient: {
   POST: vi.fn(),
 },
   generate_hash: vi.fn(),
@@ -79,7 +79,7 @@ describe('Register Component', () => {
     mockUtils.get_salt.mockResolvedValue(new Uint8Array([1, 2, 3, 4]));
     mockUtils.generate_random_bytes.mockReturnValue(new Uint8Array([5, 6, 7, 8]));
     mockUtils.generate_hash.mockResolvedValue(new Uint8Array([9, 10, 11, 12]));
-    mockUtils.fetchClient.POST.mockResolvedValue({
+    mockUtils.publicClient.POST.mockResolvedValue({
       response: { status: 201 },
       error: null,
     });
@@ -156,7 +156,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(screen.getByRole('textbox', { name: 'name' })).toHaveClass('invalid');
       expect(screen.getByRole('textbox', { name: 'email' })).toHaveClass('invalid');
       expect(screen.getByRole('textbox', { name: 'password' })).toHaveClass('invalid');
@@ -176,7 +176,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(passwordInput).toHaveClass('invalid');
       expect(screen.getByTestId('password-error')).toBeTruthy();
     })
@@ -194,7 +194,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(confirmPasswordInput).toHaveClass('invalid');
       expect(screen.getByText('confirm_password_error_message')).toBeTruthy();
     });
@@ -218,7 +218,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(checkboxes[0]).toHaveClass('invalid');
     });
   });
@@ -241,7 +241,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).not.toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).not.toHaveBeenCalled();
       expect(checkboxes[1]).toHaveClass('invalid');
     });
   });
@@ -271,7 +271,7 @@ describe('Register Component', () => {
       expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2); // For secret key and login key
       expect(mockSodium.default.crypto_box_keypair).toHaveBeenCalled();
       expect(mockSodium.default.crypto_secretbox_easy).toHaveBeenCalled();
-      expect(mockUtils.fetchClient.POST).toHaveBeenCalledWith('/auth/register', {
+      expect(mockUtils.publicClient.POST).toHaveBeenCalledWith('/auth/register', {
         body: {
           name: 'John Doe',
           email: 'john@example.com',
@@ -368,7 +368,7 @@ describe('Register Component', () => {
   });
 
   it('handles registration error correctly', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValue({
+    mockUtils.publicClient.POST.mockResolvedValue({
       response: { status: 400 },
       error: 'Registration failed',
     });
@@ -399,7 +399,7 @@ describe('Register Component', () => {
   });
 
   it('handles email already exists error (409 conflict)', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValue({
+    mockUtils.publicClient.POST.mockResolvedValue({
       response: { status: 409 },
       error: 'An account with this email already exists',
     });
@@ -562,7 +562,7 @@ describe('Register Component', () => {
     fireEvent.click(submitButton);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).toHaveBeenCalled();
+      expect(mockUtils.publicClient.POST).toHaveBeenCalled();
     });
   });
 });

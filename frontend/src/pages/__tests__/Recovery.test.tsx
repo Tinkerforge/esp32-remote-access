@@ -24,7 +24,7 @@ vi.mock('../../utils', () => ({
     AppState: { LoggedOut: 2 },
     PASSWORD_PATTERN: /.+/,
     concat_salts: vi.fn((a: Uint8Array) => a),
-    fetchClient: {
+    publicClient: {
         POST: vi.fn(),
         GET: vi.fn(),
         PUT: vi.fn(),
@@ -53,20 +53,20 @@ vi.mock('libsodium-wrappers', () => ({
 const alertMock = await import('../../components/Alert');
 const utilsMock = await import('../../utils');
 const showAlert = alertMock.showAlert as unknown as Mock;
-const fetchClientPOST = utilsMock.fetchClient.POST as unknown as Mock;
-const fetchClientGET = utilsMock.fetchClient.GET as unknown as Mock;
+const publicClientPOST = utilsMock.publicClient.POST as unknown as Mock;
+const publicClientGET = utilsMock.publicClient.GET as unknown as Mock;
 
 beforeEach(() => {
     vi.clearAllMocks();
-    fetchClientGET.mockResolvedValue({ data: { valid: true } });
-    fetchClientPOST.mockResolvedValue({ response: { status: 200 } });
+    publicClientGET.mockResolvedValue({ data: { valid: true } });
+    publicClientPOST.mockResolvedValue({ response: { status: 200 } });
 });
 
-// The Recovery page issues `/check_expiration` via `fetchClient.POST`
+// The Recovery page issues `/check_expiration` via `publicClient.POST`
 // rather than `GET`, so we route that one-off call through the POST mock
 // and dispatch by path.
 const mockExpiration = (data: unknown) => {
-    fetchClientPOST.mockImplementationOnce((path: string) => {
+    publicClientPOST.mockImplementationOnce((path: string) => {
         if (path === '/check_expiration') return Promise.resolve({ data });
         return Promise.resolve({ response: { status: 200 } });
     });
@@ -115,8 +115,8 @@ describe('Recovery page - form validation', () => {
             expect(screen.queryByText('recovery.no_file_warning_heading')).toBeNull();
         });
         // The expiration call is allowed to complete; the recovery POST must not.
-        expect(fetchClientPOST).toHaveBeenCalledTimes(1);
-        expect(fetchClientPOST).toHaveBeenCalledWith('/check_expiration', expect.any(Object));
+        expect(publicClientPOST).toHaveBeenCalledTimes(1);
+        expect(publicClientPOST).toHaveBeenCalledWith('/check_expiration', expect.any(Object));
     });
 
     it('marks the file input as invalid when a non-JSON file is uploaded', async () => {
@@ -250,7 +250,7 @@ describe('Recovery page - successful recovery submission', () => {
         });
 
         await waitFor(() => {
-            expect(fetchClientPOST).toHaveBeenCalledWith('/auth/recovery', expect.any(Object));
+            expect(publicClientPOST).toHaveBeenCalledWith('/auth/recovery', expect.any(Object));
         });
         expect(showAlert).toHaveBeenCalledWith(
             'Your new password is set!',
@@ -261,7 +261,7 @@ describe('Recovery page - successful recovery submission', () => {
     });
 
     it('surfaces the backend error when the recovery request fails', async () => {
-        fetchClientPOST.mockImplementation((path: string) => {
+        publicClientPOST.mockImplementation((path: string) => {
             if (path === '/check_expiration') return Promise.resolve({ data: { valid: true } });
             if (path === '/auth/recovery') return Promise.resolve({ response: { status: 400 }, error: 'invalid token' });
             return Promise.resolve({ response: { status: 200 } });

@@ -4,8 +4,10 @@ import * as NavbarModule from '../Navbar';
 import { connected as connectedSignal } from '../Navbar';
 import { useLocation } from 'preact-iso';
 import * as locationModule from 'preact-iso';
-import { fetchClient, AppState, loggedIn, bc, resetSecret, clearSecretKeyFromServiceWorker } from '../../utils';
+import { fetchClient, AppState, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, createAccountClient, leaveAccount } from '../../utils';
 import Median from 'median-js-bridge';
+import { removeAccount, removeAllAccounts, switchAccount, updateAccount } from '../../accounts';
+import { addAccountEmail } from '../AccountSwitcher';
 
 const { CustomNavbar } = NavbarModule;
 
@@ -20,6 +22,24 @@ vi.mock('median-js-bridge', () => ({
 
 vi.mock('logo', () => ({ default: 'logo.png' }));
 
+vi.mock('../../accounts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../accounts')>();
+  const { signal } = await import('@preact/signals');
+  return {
+    ...actual,
+    accounts: signal([
+      { id: 'active-id', email: 'active@example.com', loginSalt: 'salt' },
+      { id: 'other-id', email: 'other@example.com', loginSalt: 'salt' },
+      { id: 'expired-id', email: 'expired@example.com', loginSalt: 'salt', expired: true },
+    ]),
+    activeAccount: { id: 'active-id', email: 'active@example.com', loginSalt: 'salt' },
+    removeAccount: vi.fn(),
+    removeAllAccounts: vi.fn(),
+    switchAccount: vi.fn(),
+    updateAccount: vi.fn(),
+  };
+});
+
 describe('Navbar', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -28,6 +48,7 @@ describe('Navbar', () => {
     vi.mocked(fetchClient.GET).mockResolvedValue({ response: new Response() });
     vi.mocked(Median.isNativeApp).mockReturnValue(false);
     connectedSignal.value = false;
+    addAccountEmail.value = null;
     const loc = useLocation() as unknown as { url: string };
     loc.url = '/';
   });
@@ -40,10 +61,11 @@ describe('Navbar', () => {
 
     expect(screen.getByText('chargers')).toBeInTheDocument();
     expect(screen.getByText('token')).toBeInTheDocument();
-    expect(screen.getByTestId('user-icon').closest('a')).toHaveAttribute('href', '/user');
+    expect(screen.getByText('account_settings').closest('button')).toHaveAttribute('href', '/user');
     expect(screen.getByText('logout')).toBeInTheDocument();
+    expect(screen.getByText('logout_all_accounts')).toBeInTheDocument();
 
-    const toggler = screen.getByRole('button');
+    const toggler = document.getElementById('navbar-toggler') as HTMLElement;
     fireEvent.click(toggler);
     fireEvent.click(toggler);
   });
@@ -55,15 +77,61 @@ describe('Navbar', () => {
     expect(navbar).toHaveAttribute('hidden');
   });
 
-  it('uses the authenticated account email as the account link label', async () => {
+  it('uses the authenticated account email as the account menu label', async () => {
     vi.mocked(fetchClient.GET).mockResolvedValueOnce({
-      data: { id: 'user-1', name: 'Test User', email: 'current@example.com', has_old_charger: false },
+      data: { id: 'active-id', name: 'Test User', email: 'active@example.com', has_old_charger: false },
       response: new Response(),
     });
     render(<CustomNavbar />);
 
-    expect(await screen.findByRole('link', { name: 'current@example.com' })).toHaveAttribute('href', '/user');
+    const toggle = screen.getByTestId('dropdown-toggle');
+    await waitFor(() => expect(toggle).toHaveTextContent('active@example.com'));
     expect(fetchClient.GET).toHaveBeenCalledWith('/user/me', { credentials: 'same-origin' });
+    expect(updateAccount).not.toHaveBeenCalled();
+  });
+
+  it('stores a changed email of the active account', async () => {
+    vi.mocked(fetchClient.GET).mockResolvedValueOnce({
+      data: { id: 'active-id', name: 'Test User', email: 'changed@example.com', has_old_charger: false },
+      response: new Response(),
+    });
+    render(<CustomNavbar />);
+
+    await waitFor(() => expect(updateAccount).toHaveBeenCalledWith('active-id', { email: 'changed@example.com' }));
+  });
+
+  it('lists all accounts and switches to another one', async () => {
+    render(<CustomNavbar />);
+
+    expect(screen.getAllByText('active@example.com').length).toBeGreaterThan(0);
+    expect(screen.getByText('sign_in_again')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('other@example.com'));
+    expect(switchAccount).toHaveBeenCalledWith('other-id');
+  });
+
+  it('asks for the password again when selecting an expired account', async () => {
+    render(<CustomNavbar />);
+
+    fireEvent.click(screen.getByText('expired@example.com'));
+    expect(switchAccount).not.toHaveBeenCalled();
+    expect(addAccountEmail.value).toBe('expired@example.com');
+  });
+
+  it('does nothing when selecting the active account', async () => {
+    render(<CustomNavbar />);
+
+    const item = screen.getAllByTestId('dropdown-item').find((el) => el.textContent?.includes('active@example.com'));
+    fireEvent.click(item as HTMLElement);
+    expect(switchAccount).not.toHaveBeenCalled();
+    expect(addAccountEmail.value).toBeNull();
+  });
+
+  it('opens the add account dialog', async () => {
+    render(<CustomNavbar />);
+
+    fireEvent.click(screen.getByText('add_account'));
+    expect(addAccountEmail.value).toBe('');
   });
 
   it('keeps navigation usable when account information cannot be loaded', async () => {
@@ -72,7 +140,7 @@ describe('Navbar', () => {
     render(<CustomNavbar />);
 
     await waitFor(() => expect(warn).toHaveBeenCalled());
-    expect(screen.getByTestId('user-icon').closest('a')).toHaveAttribute('href', '/user');
+    expect(screen.getByText('account_settings').closest('button')).toHaveAttribute('href', '/user');
     expect(screen.getByText('logout')).toBeInTheDocument();
   });
 
@@ -82,11 +150,11 @@ describe('Navbar', () => {
       response: new Response(),
     });
     const { unmount } = render(<CustomNavbar />);
-    await screen.findByText('previous@example.com');
+    await waitFor(() => expect(screen.getByTestId('dropdown-toggle')).toHaveTextContent('previous@example.com'));
     unmount();
 
     render(<CustomNavbar />);
-    expect(screen.queryByText('previous@example.com')).not.toBeInTheDocument();
+    expect(screen.getByTestId('dropdown-toggle')).not.toHaveTextContent('previous@example.com');
   });
 
   it('ignores an account response arriving after logout', async () => {
@@ -99,7 +167,7 @@ describe('Navbar', () => {
     render(<CustomNavbar />);
 
     await act(async () => resolveAccount({ data: { email: 'previous@example.com' } }));
-    expect(screen.queryByText('previous@example.com')).not.toBeInTheDocument();
+    expect(screen.getByTestId('dropdown-toggle')).not.toHaveTextContent('previous@example.com');
   });
 
   it('shows the account email in the native sidebar and preserves it when restoring navigation', async () => {
@@ -113,6 +181,8 @@ describe('Navbar', () => {
     const expected = expect.objectContaining({
       items: expect.arrayContaining([
         expect.objectContaining({ label: 'navbar.user (current@example.com)', url: '/user' }),
+        expect.objectContaining({ label: 'navbar.switch_to', url: '/devices?account=other-id' }),
+        expect.objectContaining({ label: 'navbar.add_account', url: '/devices?add_account=true' }),
       ]),
     });
     await waitFor(() => expect(Median.sidebar.setItems).toHaveBeenLastCalledWith(expected));
@@ -155,10 +225,26 @@ describe('Navbar', () => {
 
     expect(fetchClient.GET).toHaveBeenCalledWith('/user/logout', { params: { query: { logout_all: false } }, credentials: 'same-origin' });
     expect(resetSecret).toHaveBeenCalled();
-    expect(window.localStorage.removeItem).toHaveBeenCalledWith('loginSalt');
-    expect(clearSecretKeyFromServiceWorker).toHaveBeenCalled();
+    expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
+    expect(removeAccount).toHaveBeenCalledWith('active-id');
+    expect(leaveAccount).toHaveBeenCalled();
+  });
+
+  it('logoutAllAccounts() ends the session of every logged in account without refreshing', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 401 }));
+
+    await NavbarModule.logoutAllAccounts();
+
+    expect(fetchSpy.mock.calls).toEqual([
+      ['/api/accounts/active-id/user/logout?logout_all=false', { credentials: 'same-origin' }],
+      ['/api/accounts/other-id/user/logout?logout_all=false', { credentials: 'same-origin' }],
+    ]);
+    expect(createAccountClient).not.toHaveBeenCalled();
+    expect(leaveAccount).not.toHaveBeenCalled();
+    expect(resetSecret).toHaveBeenCalled();
+    expect(clearAllSecretKeysFromServiceWorker).toHaveBeenCalled();
+    expect(removeAllAccounts).toHaveBeenCalled();
     expect(loggedIn.value).toBe(AppState.LoggedOut);
-    expect(bc.postMessage).toHaveBeenCalledWith('logout');
   });
 
   it('logout() shows alert when logout_all fails', async () => {
@@ -172,6 +258,7 @@ describe('Navbar', () => {
 
     expect(showAlertSpy).toHaveBeenCalledWith('boom', 'danger');
     expect(resetSecret).not.toHaveBeenCalled();
+    expect(removeAccount).not.toHaveBeenCalled();
   });
 
   it('setAppNavigation configures sidebar via Median', async () => {

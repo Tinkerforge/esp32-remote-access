@@ -33,6 +33,12 @@ use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHel
 use diesel_async::RunQueryDsl as _;
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
+    cfg.configure(configure_authenticated);
+    cfg.service(add_with_token::add_with_token);
+    cfg.service(allow_user::allow_user);
+}
+
+pub fn configure_authenticated(cfg: &mut web::ServiceConfig) {
     let scope = web::scope("/charger")
         .wrap(JwtMiddleware)
         .service(add::add)
@@ -44,8 +50,6 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
         .service(allow_user::allow_user)
         .service(get_key::get_key);
     cfg.service(scope);
-    cfg.service(add_with_token::add_with_token);
-    cfg.service(allow_user::allow_user);
 }
 
 pub async fn get_charger_uuid(

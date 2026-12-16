@@ -1,17 +1,27 @@
 use std::str::FromStr;
 
 use actix_web::{
-    cookie::Cookie, error::ErrorUnauthorized, get, web, HttpRequest, HttpResponse, Responder,
+    error::ErrorUnauthorized,
+    get,
+    http::header::{HeaderValue, SET_COOKIE},
+    web, HttpRequest, HttpResponse, Responder,
 };
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use db_connector::models::{refresh_tokens::RefreshToken, users::User};
 use diesel::{result::Error::NotFound, QueryDsl};
 use diesel_async::RunQueryDsl as _;
 use jsonwebtoken::{decode, DecodingKey, Validation};
 
 use crate::{
-    error::Error, middleware::get_token, models::token_claims::TokenClaims,
-    routes::auth::login::create_refresh_token, utils::get_connection, AppState,
+    error::Error,
+    middleware::get_token,
+    models::{
+        session_scope::{response_with_cookies, SessionScope},
+        token_claims::TokenClaims,
+    },
+    routes::auth::login::create_session_cookies,
+    utils::get_connection,
+    AppState,
 };
 
 pub fn extract_token(token: String, jwt_secret: &str) -> actix_web::Result<(uuid::Uuid, usize)> {
@@ -34,8 +44,12 @@ pub fn extract_token(token: String, jwt_secret: &str) -> actix_web::Result<(uuid
     Ok((session_id, claims.exp))
 }
 
-async fn validate_token(req: &HttpRequest) -> actix_web::Result<User> {
-    let token = match get_token(req, "refresh_token") {
+/// Validate the refresh token of `scope` and consume it.
+pub(crate) async fn validate_token(
+    req: &HttpRequest,
+    scope: SessionScope,
+) -> actix_web::Result<User> {
+    let token = match get_token(req, scope.refresh_cookie_name()) {
         Some(token) => token,
         None => return Err(ErrorUnauthorized("Refresh-Token is missing")),
     };
@@ -59,6 +73,10 @@ async fn validate_token(req: &HttpRequest) -> actix_web::Result<User> {
             Err(_err) => return Err(Error::InternalError.into()),
         }
     };
+
+    if !scope.permits(refresh_token.user_id) {
+        return Err(ErrorUnauthorized("Session belongs to another account"));
+    }
 
     // Only delete the token after we've confirmed it exists and is valid.
     // `delete_refresh_token` acquires its own connection internally, so we
@@ -116,71 +134,33 @@ pub async fn jwt_refresh(
     req: HttpRequest,
     state: web::Data<AppState>,
 ) -> actix_web::Result<impl Responder> {
-    let user = match validate_token(&req).await {
+    let scope = SessionScope::from_request(&req)?;
+    let user = match validate_token(&req, scope).await {
         Ok(u) => u,
         Err(err) => {
-            let access_token = Cookie::build("access_token", "")
-                .path("/")
-                .max_age(actix_web::cookie::time::Duration::new(-1, 0))
-                .http_only(true)
-                .finish();
-            let refresh_token = Cookie::build("refresh_token", "")
-                .path("/")
-                .max_age(actix_web::cookie::time::Duration::new(-1, 0))
-                .http_only(true)
-                .finish();
-
             log::error!("JWT-Refresh failed: {err}");
-            let mut err = err.error_response();
-            err.add_removal_cookie(&access_token)?;
-            err.add_removal_cookie(&refresh_token)?;
-
-            return Ok(err);
+            return clear_session(err, scope);
         }
     };
 
-    let now = Utc::now();
-    let iat = now.timestamp() as usize;
-    let exp = if let Some(exp) =
-        now.checked_add_signed(TimeDelta::minutes(super::login::MAX_TOKEN_AGE_MINUTES))
-    {
-        exp.timestamp() as usize
-    } else {
-        return Err(Error::InternalError.into());
-    };
-    let claims = TokenClaims {
-        iat,
-        exp,
-        sub: user.id.to_string(),
-    };
+    let cookies = create_session_cookies(&state, user.id, scope).await?;
 
-    let token = match jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(state.jwt_secret.as_ref()),
-    ) {
-        Ok(token) => token,
-        Err(_err) => return Err(Error::InternalError.into()),
-    };
+    Ok(response_with_cookies(cookies).body(""))
+}
 
-    let cookie = Cookie::build("access_token", token)
-        .path("/")
-        .max_age(actix_web::cookie::time::Duration::minutes(
-            super::login::MAX_TOKEN_AGE_MINUTES,
-        ))
-        .http_only(true)
-        .same_site(actix_web::cookie::SameSite::Strict)
-        .secure(true)
-        .finish();
+/// Turn `err` into a response that also removes the session cookies of `scope`.
+pub(crate) fn clear_session(
+    err: actix_web::Error,
+    scope: SessionScope,
+) -> actix_web::Result<HttpResponse> {
+    let mut response = err.error_response();
+    for cookie in scope.removal_cookies() {
+        response
+            .headers_mut()
+            .append(SET_COOKIE, HeaderValue::from_str(&cookie)?);
+    }
 
-    let cookie_string = format!("{cookie}; Partitioned;");
-
-    let refresh_cookie = create_refresh_token(&state, user.id).await?;
-
-    Ok(HttpResponse::Ok()
-        .append_header(("Set-Cookie", cookie_string))
-        .append_header(("Set-Cookie", refresh_cookie))
-        .body(""))
+    Ok(response)
 }
 
 #[cfg(test)]

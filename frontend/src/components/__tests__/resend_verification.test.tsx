@@ -2,9 +2,9 @@ import { render, fireEvent, waitFor, screen } from '@testing-library/preact';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ResendVerification } from '../ResendVerification';
 
-// Mock utils (fetchClient) – path resolution to actual file used by component
+// Mock utils (publicClient) – path resolution to actual file used by component
 vi.mock('../../utils', () => ({
-  fetchClient: {
+  publicClient: {
     POST: vi.fn(),
   },
 }));
@@ -38,14 +38,14 @@ describe('ResendVerification', () => {
   });
 
   it('calls API and shows success alert on 200', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValue({ response: { status: 200 } });
+    mockUtils.publicClient.POST.mockResolvedValue({ response: { status: 200 } });
 
     render(<ResendVerification email="user@example.com" />);
   const btn = screen.getByTestId('submit-button');
     fireEvent.click(btn);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).toHaveBeenCalledWith('/auth/resend_verification', {
+      expect(mockUtils.publicClient.POST).toHaveBeenCalledWith('/auth/resend_verification', {
         body: { email: 'user@example.com' },
         headers: { 'X-Lang': 'en' },
       });
@@ -56,14 +56,14 @@ describe('ResendVerification', () => {
   });
 
   it('calls API and shows error alert on non-200', async () => {
-    mockUtils.fetchClient.POST.mockResolvedValue({ response: { status: 500 } });
+    mockUtils.publicClient.POST.mockResolvedValue({ response: { status: 500 } });
 
     render(<ResendVerification email="user2@example.com" />);
   const btn = screen.getByTestId('submit-button');
     fireEvent.click(btn);
 
     await waitFor(() => {
-      expect(mockUtils.fetchClient.POST).toHaveBeenCalledTimes(1);
+      expect(mockUtils.publicClient.POST).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId('resend-error')).toBeTruthy();
       // Button still present (still can retry) since done=false
   expect(screen.getByTestId('submit-button')).toBeTruthy();
@@ -73,7 +73,7 @@ describe('ResendVerification', () => {
   it('shows spinner and prevents double submission while sending', async () => {
     let resolvePromise: (value: unknown) => void;
     const pending = new Promise(resolve => { resolvePromise = resolve; });
-    mockUtils.fetchClient.POST.mockReturnValue(pending);
+    mockUtils.publicClient.POST.mockReturnValue(pending);
 
     render(<ResendVerification email="spinner@example.com" />);
   const btn = screen.getByTestId('submit-button');
@@ -81,7 +81,7 @@ describe('ResendVerification', () => {
     // Immediate second click attempt
     fireEvent.click(btn);
 
-    expect(mockUtils.fetchClient.POST).toHaveBeenCalledTimes(1);
+    expect(mockUtils.publicClient.POST).toHaveBeenCalledTimes(1);
 
     // Spinner should be visible while pending (mocked Spinner renders 'Loading...')
     expect(screen.getByText('Loading...')).toBeTruthy();

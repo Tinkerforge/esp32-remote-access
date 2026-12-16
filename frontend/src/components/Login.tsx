@@ -1,7 +1,7 @@
 import { Component } from "preact";
 import Button from "react-bootstrap/Button";
 import Form from "react-bootstrap/Form";
-import { AppState, bc, fetchClient, loggedIn, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user } from "../utils";
+import { clearLegacySession, createAccountClient, publicClient, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user } from "../utils";
 import { showAlert } from "./Alert";
 import { Modal } from "react-bootstrap";
 import { useTranslation } from "react-i18next";
@@ -10,10 +10,15 @@ import { ResendVerification } from "./ResendVerification";
 import sodium from "libsodium-wrappers";
 import { Base64 } from "js-base64";
 import i18n from "../i18n";
+import { addAccount, switchAccount } from "../accounts";
 
 interface LoginSchema {
     email: string,
     login_key: number[],
+}
+
+interface LoginProps {
+    email?: string,
 }
 
 interface LoginState {
@@ -24,11 +29,11 @@ interface LoginState {
     unverified_email: string | null,
 }
 
-export class Login extends Component<Record<string, never>, LoginState> {
-    constructor() {
-        super();
+export class Login extends Component<LoginProps, LoginState> {
+    constructor(props: LoginProps) {
+        super(props);
         this.state = {
-            email: "",
+            email: props.email ?? "",
             password: "",
             show_modal: false,
             credentials_wrong: false,
@@ -54,7 +59,6 @@ export class Login extends Component<Record<string, never>, LoginState> {
         }
 
         const loginSaltBs64 = Base64.fromUint8Array(login_salt);
-        window.localStorage.setItem("loginSalt", loginSaltBs64);
 
         const login_key = await generate_hash(this.state.password, login_salt);
 
@@ -63,21 +67,20 @@ export class Login extends Component<Record<string, never>, LoginState> {
             login_key: [].slice.call(login_key)
         };
 
-        {
-            const {error, response} = await fetchClient.POST("/auth/login", {body: login_schema, credentials: "same-origin"});
-            if (response.status === 403) {
-                this.setState({unverified_email: login_schema.email});
-                showAlert(i18n.t("login.verify_before_login"), "danger", "login", i18n.t("login.verify_before_login_heading"));
-                return;
-            } else if (error) {
-                this.setState({credentials_wrong: true});
-                return;
-            }
+        const {data: session, error, response} = await publicClient.POST("/auth/account_login", {body: login_schema, credentials: "same-origin"});
+        if (response.status === 403) {
+            this.setState({unverified_email: login_schema.email});
+            showAlert(i18n.t("login.verify_before_login"), "danger", "login", i18n.t("login.verify_before_login_heading"));
+            return;
+        } else if (error || !session) {
+            this.setState({credentials_wrong: true});
+            return;
         }
 
-        const {data, response, error} = await fetchClient.GET("/user/get_secret", {credentials: "same-origin"});
-        if (200 !== response.status || !data) {
-            const text = `Failed with status ${response.status}: ${error}`;
+        const accountClient = createAccountClient(session.id);
+        const {data, response: secretResponse, error: secretError} = await accountClient.GET("/user/get_secret", {credentials: "same-origin"});
+        if (200 !== secretResponse.status || !data) {
+            const text = `Failed with status ${secretResponse.status}: ${secretError}`;
             showAlert(text, "danger");
             return;
         }
@@ -85,9 +88,16 @@ export class Login extends Component<Record<string, never>, LoginState> {
         const secret_key = await generate_hash(this.state.password, new Uint8Array(secret_salt), sodium.crypto_secretbox_KEYBYTES);
         const encoded_key = Base64.fromUint8Array(secret_key);
 
-        await storeSecretKeyInServiceWorker(encoded_key);
-        loggedIn.value = AppState.LoggedIn;
-        bc.postMessage("login");
+        const {data: user} = await accountClient.GET("/user/me", {credentials: "same-origin"});
+
+        await storeSecretKeyInServiceWorker(session.id, encoded_key);
+        await clearLegacySession();
+        addAccount({
+            id: session.id,
+            email: user?.email ?? login_schema.email.toLowerCase(),
+            loginSalt: loginSaltBs64,
+        });
+        switchAccount(session.id, window.location.pathname + window.location.search);
     }
 
     render() {
@@ -101,7 +111,7 @@ export class Login extends Component<Record<string, never>, LoginState> {
                 </Modal.Header>
                 <Form onSubmit={async (e: SubmitEvent) => {
                     e.preventDefault();
-                    const {response, error} = await fetchClient.GET("/auth/start_recovery", {params: {query: {email: this.state.email}}, headers: {"X-Lang": i18n.language}});
+                    const {response, error} = await publicClient.GET("/auth/start_recovery", {params: {query: {email: this.state.email}}, headers: {"X-Lang": i18n.language}});
                     if (response.status !== 200) {
                         this.setState({show_modal: false});
                         showAlert(t("error_alert_text", {status: response.status, text: error, interpolation: {escapeValue: false}}), "danger");

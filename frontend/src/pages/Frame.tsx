@@ -3,6 +3,7 @@ import Worker from '../worker?worker';
 import { Button, Container, Row, Spinner } from 'react-bootstrap';
 import { connected, setAppNavigation } from '../components/Navbar';
 import { fetchClient, get_decrypted_secret, isDebugMode, pub_key, secret } from '../utils';
+import { activeAccount, activeApiBase, ACCOUNT_QUERY_PARAM } from '../accounts';
 import Median from "median-js-bridge";
 import i18n from '../i18n';
 import { Dispatch, StateUpdater, useEffect, useState, useRef } from 'preact/hooks';
@@ -124,6 +125,7 @@ class VirtualNetworkInterface {
         if (e.data === "started") {
             this.worker.onmessage = (e) => this.handleWorkerMessage(e);
             const message_data: SetupMessage = {
+                apiBase: activeApiBase,
                 chargerID: this.chargerInfo.id,
                 port: this.chargerInfo.configured_port,
                 secret: secret as Uint8Array,
@@ -163,6 +165,9 @@ class VirtualNetworkInterface {
                     const urlParamsArray: [string, string][] = [];
                     if (!this.path) {
                         urlParamsArray.push(['charger', this.chargerInfo.id]);
+                        if (activeAccount) {
+                            urlParamsArray.push([ACCOUNT_QUERY_PARAM, activeAccount.id]);
+                        }
                     }
                     const urlParams = new URLSearchParams(urlParamsArray);
                     iframe.src = `/wg-${this.id}/${this.path}?${urlParams.toString()}`;

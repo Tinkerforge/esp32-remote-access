@@ -22,6 +22,19 @@ sessions, keeping the new login usable. Normal token rotation replaces its
 previous session and does not accumulate sessions. Evicted sessions need to
 log in again once their access JWT expires.
 
+### Account-scoped sessions
+
+The frontend can be logged in to several accounts at once. Every JWT-protected
+route below, as well as `/auth/jwt_refresh`, is also registered below
+`/accounts/{account_id}`, for example `/api/accounts/UUID/user/me` or
+`/api/accounts/UUID/charger/get_devices`. These routes use the
+`account_access_token` and `account_refresh_token` cookies, which
+`/auth/account_login` and `/auth/migrate_session` set with path
+`/api/accounts/UUID`. Bearer tokens are accepted as well. Tokens and refresh
+sessions of another account are rejected with 401, and a rejected refresh
+session is not consumed. Logout below this path removes only that account's
+cookies.
+
 Device endpoints authenticate using credentials in their request bodies;
 authorization-token endpoints are distinct from JWT authentication. JSON byte
 vectors are arrays of integers; fields explicitly defined as Base64 strings
@@ -38,7 +51,9 @@ These routes do not require an access JWT.
 | POST | `/auth/register` | Register `name`, `email`, login key/salt and encrypted secret/nonce/salt; returns 201 |
 | GET | `/auth/verify?id=...` | Verify an emailed UUID and redirect to the frontend |
 | POST | `/auth/resend_verification` | Request another verification email with `{email}` |
-| POST | `/auth/login` | Validate `{email, login_key}` and set cookies |
+| POST | `/auth/login` | Validate `{email, login_key}` and set site-wide cookies |
+| POST | `/auth/account_login` | Validate `{email, login_key}`, set account-scoped cookies and return `{id}` |
+| POST | `/auth/migrate_session` | Consume the site-wide refresh session, set account-scoped cookies, remove the site-wide cookies and return `{id}` |
 | GET | `/auth/jwt_refresh` | Rotate the refresh session and issue new cookies; requires refresh JWT |
 | GET | `/auth/start_recovery?email=...` | Email a recovery link; unknown accounts also return 200 |
 | POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation |

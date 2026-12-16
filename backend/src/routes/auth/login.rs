@@ -17,7 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use actix_web::{cookie::Cookie, post, web, HttpRequest, HttpResponse, Responder};
+use actix_web::{cookie::time::Duration, post, web, HttpRequest, Responder};
 use actix_web_validator::Json;
 use argon2::password_hash::phc::PasswordHash;
 use chrono::{Days, TimeDelta, Utc};
@@ -29,8 +29,14 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use crate::{
-    error::Error, models::token_claims::TokenClaims, rate_limit::LoginRateLimiter,
-    utils::get_connection, AppState,
+    error::Error,
+    models::{
+        session_scope::{response_with_cookies, SessionScope},
+        token_claims::TokenClaims,
+    },
+    rate_limit::LoginRateLimiter,
+    utils::get_connection,
+    AppState,
 };
 
 pub const MAX_TOKEN_AGE_MINUTES: i64 = 6;
@@ -132,16 +138,64 @@ pub async fn login(
     rate_limiter: web::Data<LoginRateLimiter>,
     req: HttpRequest,
 ) -> Result<impl Responder, actix_web::Error> {
+    let uuid = authenticate(&state, &data, &rate_limiter, &req).await?;
+    let cookies = create_session_cookies(&state, uuid, SessionScope::Legacy).await?;
+
+    Ok(response_with_cookies(cookies).body(""))
+}
+
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
+pub struct AccountSessionResponse {
+    pub id: String,
+}
+
+/// Login user with a session that is only valid below `/accounts/{id}`.
+/// This allows a browser to stay logged in to multiple accounts at once.
+#[utoipa::path(
+    context_path = "/auth",
+    request_body = LoginSchema,
+    responses(
+        (status = 200, description = "Login was successful", body = AccountSessionResponse),
+        (status = 401, description = "Credentials were incorrect"),
+        (status = 403, description = "Not verified"),
+    )
+)]
+#[post("/account_login")]
+pub async fn account_login(
+    state: web::Data<AppState>,
+    data: Json<LoginSchema>,
+    rate_limiter: web::Data<LoginRateLimiter>,
+    req: HttpRequest,
+) -> Result<impl Responder, actix_web::Error> {
+    let uuid = authenticate(&state, &data, &rate_limiter, &req).await?;
+    let cookies = create_session_cookies(&state, uuid, SessionScope::Account(uuid)).await?;
+
+    Ok(response_with_cookies(cookies).json(AccountSessionResponse {
+        id: uuid.to_string(),
+    }))
+}
+
+async fn authenticate(
+    state: &web::Data<AppState>,
+    data: &LoginSchema,
+    rate_limiter: &LoginRateLimiter,
+    req: &HttpRequest,
+) -> Result<uuid::Uuid, actix_web::Error> {
     let email = data.email.to_lowercase();
-    rate_limiter.check(email.clone(), &req)?;
+    rate_limiter.check(email.clone(), req)?;
 
-    let uuid = validate_password(&data.login_key, FindBy::Email(email), &state).await?;
+    validate_password(&data.login_key, FindBy::Email(email), state).await
+}
 
+/// Create the access and refresh cookies for a new session of `user_id`.
+pub async fn create_session_cookies(
+    state: &web::Data<AppState>,
+    user_id: uuid::Uuid,
+    scope: SessionScope,
+) -> actix_web::Result<[String; 2]> {
     let now = Utc::now();
     let iat = now.timestamp() as usize;
-    let exp = if let Some(exp) =
-        now.checked_add_signed(TimeDelta::minutes(super::login::MAX_TOKEN_AGE_MINUTES))
-    {
+    let exp = if let Some(exp) = now.checked_add_signed(TimeDelta::minutes(MAX_TOKEN_AGE_MINUTES)) {
         exp.timestamp() as usize
     } else {
         return Err(Error::InternalError.into());
@@ -149,7 +203,7 @@ pub async fn login(
     let claims = TokenClaims {
         iat,
         exp,
-        sub: uuid.to_string(),
+        sub: user_id.to_string(),
     };
 
     let token = match jsonwebtoken::encode(
@@ -161,28 +215,20 @@ pub async fn login(
         Err(_err) => return Err(Error::InternalError.into()),
     };
 
-    let cookie = Cookie::build("access_token", token)
-        .path("/")
-        .max_age(actix_web::cookie::time::Duration::minutes(
-            MAX_TOKEN_AGE_MINUTES,
-        ))
-        .http_only(true)
-        .same_site(actix_web::cookie::SameSite::Strict)
-        .secure(true)
-        .finish();
+    let access_cookie = scope.session_cookie(
+        scope.access_cookie_name(),
+        token,
+        Duration::minutes(MAX_TOKEN_AGE_MINUTES),
+    );
+    let refresh_cookie = create_refresh_token(state, user_id, scope).await?;
 
-    let cookie_string = format!("{cookie}; Partitioned;");
-    let refresh_cookie = create_refresh_token(&state, uuid).await?;
-
-    Ok(HttpResponse::Ok()
-        .append_header(("Set-Cookie", cookie_string))
-        .append_header(("Set-Cookie", refresh_cookie))
-        .body(""))
+    Ok([access_cookie, refresh_cookie])
 }
 
 pub async fn create_refresh_token(
     state: &web::Data<AppState>,
     user_id: uuid::Uuid,
+    scope: SessionScope,
 ) -> actix_web::Result<String> {
     let token_id = uuid::Uuid::new_v4();
 
@@ -260,24 +306,18 @@ pub async fn create_refresh_token(
         Err(_err) => return Err(Error::InternalError.into()),
     };
 
-    let cookie = Cookie::build("refresh_token", token)
-        .path("/")
-        .max_age(actix_web::cookie::time::Duration::days(
-            MAX_REFRESH_TOKEN_AGE_DAYS,
-        ))
-        .http_only(true)
-        .same_site(actix_web::cookie::SameSite::Strict)
-        .secure(true)
-        .finish();
-
-    Ok(format!("{cookie}; Partitioned;"))
+    Ok(scope.session_cookie(
+        scope.refresh_cookie_name(),
+        token,
+        Duration::days(MAX_REFRESH_TOKEN_AGE_DAYS),
+    ))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::HashSet;
 
-    use actix_web::{http::header::ContentType, test, App};
+    use actix_web::{cookie::Cookie, http::header::ContentType, test, App};
 
     use super::*;
     use crate::defer_async;
@@ -350,7 +390,9 @@ pub(crate) mod tests {
         let mut expected: HashSet<_> = tokens.iter().map(|token| token.id).collect();
 
         for _ in 0..3 {
-            let cookie = create_refresh_token(&state, uid).await.unwrap();
+            let cookie = create_refresh_token(&state, uid, SessionScope::Legacy)
+                .await
+                .unwrap();
             expected.insert(refresh_cookie_id(&cookie, &state));
         }
 
@@ -410,7 +452,9 @@ pub(crate) mod tests {
             (0..MAX_REFRESH_TOKENS_PER_USER).map(|_| expiration),
         )
         .await;
-        let cookie = create_refresh_token(&state, uid).await.unwrap();
+        let cookie = create_refresh_token(&state, uid, SessionScope::Legacy)
+            .await
+            .unwrap();
         let mut current_id = refresh_cookie_id(&cookie, &state);
         let mut current_token = Cookie::parse(cookie).unwrap().value().to_owned();
         let mut expected = refresh_token_ids(&state, uid).await;
@@ -462,11 +506,14 @@ pub(crate) mod tests {
         )
         .await;
 
-        let results =
-            futures_util::future::join_all((0..20).map(|i| {
-                create_refresh_token(if i % 2 == 0 { &state } else { &other_state }, uid)
-            }))
-            .await;
+        let results = futures_util::future::join_all((0..20).map(|i| {
+            create_refresh_token(
+                if i % 2 == 0 { &state } else { &other_state },
+                uid,
+                SessionScope::Legacy,
+            )
+        }))
+        .await;
         let ids = refresh_token_ids(&state, uid).await;
         assert_eq!(ids.len(), MAX_REFRESH_TOKENS_PER_USER as usize);
         for result in results {

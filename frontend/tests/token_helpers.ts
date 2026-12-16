@@ -10,7 +10,7 @@ export async function createToken(page: Page, name: string, useOnce = true) {
   }
 
   const createResponse = page.waitForResponse((response) =>
-    response.url().includes('/api/user/create_authorization_token') &&
+    response.url().includes('/user/create_authorization_token') &&
     response.request().method() === 'POST'
   );
   await page.getByRole('button', { name: 'Create token' }).click();
@@ -33,7 +33,7 @@ export async function deleteToken(page: Page, name: string) {
   }
 
   const deleteResponse = page.waitForResponse((response) =>
-    response.url().includes('/api/user/delete_authorization_token') &&
+    response.url().includes('/user/delete_authorization_token') &&
     response.request().method() === 'DELETE'
   );
   await tokenItem.getByRole('button', { name: 'Delete' }).click();

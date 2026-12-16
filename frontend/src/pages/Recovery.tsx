@@ -1,6 +1,6 @@
 import { Base64 } from "js-base64";
 import { Button, Card, Form, Modal } from "react-bootstrap";
-import { AppState, concat_salts, fetchClient, generate_hash, generate_random_bytes, get_salt, loggedIn } from "../utils";
+import { AppState, concat_salts, publicClient, generate_hash, generate_random_bytes, get_salt, loggedIn } from "../utils";
 import sodium from "libsodium-wrappers";
 import { showAlert } from "../components/Alert";
 import { useTranslation } from "react-i18next";
@@ -25,7 +25,7 @@ export function Recovery() {
     const { route, query } = useLocation();
 
     useEffect(() => {
-        fetchClient.POST("/check_expiration", {body: {token: query.token, token_type: "Recovery"}})
+        publicClient.POST("/check_expiration", {body: {token: query.token, token_type: "Recovery"}})
             .then(({data}) => {
                 if (!data) {
                     showAlert(t("recovery.token_expired"), "danger");
@@ -103,7 +103,7 @@ export function Recovery() {
             reused_secret: secret_reuse,
         }
 
-        const {response, error} = await fetchClient.POST("/auth/recovery", {body: payload});
+        const {response, error} = await publicClient.POST("/auth/recovery", {body: payload});
         if (response.status === 200) {
             showAlert("Your new password is set!", "success", "recovery", "Success");
             showModal.value = true;
