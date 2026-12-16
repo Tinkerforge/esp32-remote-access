@@ -194,9 +194,18 @@ export async function ensureChargerConnected(page: Page, email: string, password
 
   // Create an auth token on the account.
   await page.getByRole('link', { name: 'Token' }).click();
-  await page.getByRole('textbox', { name: 'Name' }).fill('Test');
+  const tokenName = `Test ${Date.now()}`;
+  await page.getByRole('textbox', { name: 'Name' }).fill(tokenName);
+  const createResponse = page.waitForResponse((response) =>
+    response.url().includes('/user/create_authorization_token') &&
+    response.request().method() === 'POST'
+  );
   await page.getByRole('button', { name: 'Create token' }).click();
-  const token = await page.getByRole('textbox').nth(1).inputValue();
+  expect((await createResponse).status()).toBe(201);
+  // Used tokens from earlier tests show a masked placeholder in their textbox.
+  const tokenItem = page.locator('.token-item', { hasText: tokenName });
+  await expect(tokenItem).toBeVisible();
+  const token = await tokenItem.getByRole('textbox').inputValue();
 
   // Register the wallbox using the token.
   await configureChargerRelay(page);

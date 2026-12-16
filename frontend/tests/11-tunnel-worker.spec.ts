@@ -183,7 +183,7 @@ test.describe('built worker tunnels', () => {
         worker.onerror = event => finish(new Error(event.message));
         worker.onmessage = ({ data }) => {
           if (data === 'started') { started = true; worker.postMessage({ type: 4, data: {
-            chargerID: profile, port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: true,
+            apiBase: '/api', chargerID: profile, port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: true,
           } }); }
           if (data === 'ready' && !ready) {
             ready = true;
@@ -289,7 +289,7 @@ test.describe('built worker tunnels', () => {
       worker.onerror = event => state.errors.push(event.message);
       worker.onmessage = ({ data }) => {
         if (data === 'started') worker.postMessage({ type: 4, data: {
-          chargerID: 'auto', port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: false,
+          apiBase: '/api', chargerID: 'auto', port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: false,
         } });
         if (data === 'ready') {
           state.ready++;
@@ -333,7 +333,7 @@ test.describe('built worker tunnels', () => {
       });
       worker.onmessage = ({ data }) => {
         if (data === 'started') worker.postMessage({ type: 4, data: {
-          chargerID: 'legacy', port: 80, mtu: 1240, secret: new Uint8Array(secret), debugMode: true,
+          apiBase: '/api', chargerID: 'legacy', port: 80, mtu: 1240, secret: new Uint8Array(secret), debugMode: true,
         } });
         if (data === 'ready') {
           for (const cache of caches) {

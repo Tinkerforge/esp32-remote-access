@@ -1,10 +1,10 @@
 import { test, expect } from '@playwright/test';
-import { login, testPassword1, testUser1Email, testUserName1 } from './common';
+import { login, openAccountSettings, testPassword1, testUser1Email, testUserName1 } from './common';
 
 test('account information validation', async ({ page }) => {
   await login(page, testUser1Email, testPassword1);
 
-  await page.getByRole('link', { name: testUser1Email, exact: true }).click();
+  await openAccountSettings(page);
 
   const nameInput = page.getByLabel('Name', { exact: true });
   const saveButton = page.getByRole('button', { name: 'Save changes' });
@@ -18,7 +18,7 @@ test('account information validation', async ({ page }) => {
   await nameInput.fill(testUserName1);
   const [response] = await Promise.all([
     page.waitForResponse((resp) =>
-      new URL(resp.url()).pathname === '/api/user/update_user' && resp.request().method() === 'PUT'
+      new URL(resp.url()).pathname.endsWith('/user/update_user') && resp.request().method() === 'PUT'
     ),
     saveButton.click(),
   ]);
@@ -31,7 +31,7 @@ test('account information validation', async ({ page }) => {
 test('password change dialog validation', async ({ page }) => {
   await login(page, testUser1Email, testPassword1);
 
-  await page.getByRole('link', { name: testUser1Email, exact: true }).click();
+  await openAccountSettings(page);
   await page.getByRole('button', { name: 'Change password' }).click();
 
   await page.getByLabel('Current password').fill(testPassword1);
@@ -50,7 +50,7 @@ test('password change dialog validation', async ({ page }) => {
 test('account local settings and account action modals', async ({ page }) => {
   await login(page, testUser1Email, testPassword1);
 
-  await page.getByRole('link', { name: testUser1Email, exact: true }).click();
+  await openAccountSettings(page);
   await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled();
 
   const debugSwitch = page.getByLabel('Debug mode');

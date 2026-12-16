@@ -97,7 +97,7 @@ test('creating an unnamed reusable token auto-names it and updates status text',
   await expect(page.getByText('This token can be used multiple times until manually deleted')).toBeVisible();
 
   const createResponse = page.waitForResponse((response) =>
-    response.url().includes('/api/user/create_authorization_token') &&
+    response.url().includes('/user/create_authorization_token') &&
     response.request().method() === 'POST'
   );
   await page.getByRole('button', { name: 'Create token' }).click();

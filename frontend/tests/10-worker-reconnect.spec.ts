@@ -90,7 +90,7 @@ test('worker reconnect tolerates iframe traffic while replacement keys load', as
       state.worker.onmessage = ({ data }) => {
         state.messages.push(data);
         if (data === 'started') state.worker.postMessage({ type: 4, data: {
-          chargerID: 'charger', port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: true,
+          apiBase: '/api', chargerID: 'charger', port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: true,
         } });
       };
     }, { workerFile, secret: Array.from(secret) });

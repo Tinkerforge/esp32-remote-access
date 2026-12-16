@@ -71,7 +71,7 @@ async function deleteAllGroupings(page: Page): Promise<void> {
   */
 function waitForGroupingApi(page: Page, method: string, endpoint: string) {
     return page.waitForResponse(
-        (r) => r.url().includes(`/api${endpoint}`) && r.request().method() === method,
+        (r) => new URL(r.url()).pathname.endsWith(endpoint) && r.request().method() === method,
         { timeout: 15_000 }
     );
 }
@@ -128,7 +128,7 @@ test.describe('GroupingModal', () => {
         await page.evaluate(() => localStorage.setItem('groupByEnabled', 'false'));
         await page.reload();
 
-        // The login() helper only awaits the /api/auth/login response; the page
+        // The login() helper only awaits the /api/auth/account_login response. The page
         // then has to fetch the secret salt, decrypt the secret key, and switch
         // to the devices view. Wait for the device list to actually render and
         // the wallbox row to appear before continuing.
