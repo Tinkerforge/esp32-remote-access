@@ -39,7 +39,7 @@ use crate::udp_server::packet::ChargeLogSendMetadata;
 
 use super::{
     device::ManagementDevice,
-    packet::ManagementPacket,
+    packet::{ManagementPacket, RemoveUserCommandPacket},
     pcap_logger::PcapLogger,
     peer_discovery::{random_management_address, PeerDiscovery, ALL_NODES_ADDRESS},
 };
@@ -463,6 +463,15 @@ impl<'a> ManagementSocket<'a> {
             log::warn!("Management command queue is full for {}", self.charger_id);
         }
         self.poll();
+    }
+
+    /// Drop `RemoveUser` commands for `user_id` that are still queued. Returns
+    /// whether there was one.
+    pub fn cancel_queued_user_removal(&mut self, user_id: uuid::Uuid) -> bool {
+        let queued = self.pending_packets.len();
+        self.pending_packets
+            .retain(|data| RemoveUserCommandPacket::removed_user(data) != Some(user_id));
+        self.pending_packets.len() != queued
     }
 
     fn send_slice(&self, data: &[u8]) -> Result<(), String> {
@@ -1113,6 +1122,45 @@ mod tests {
         );
         charger.encrypt_and_send_slice(b"IPv6 management response");
         assert_eq!(deliver_one(&mut server).await, b"IPv6 management response");
+    }
+
+    #[actix_web::test]
+    async fn queued_user_removal_can_be_cancelled_before_discovery_finishes() {
+        use super::super::packet::{ManagementPacketHeader, PacketType, RemoveUserCommand};
+
+        let (mut server, mut charger) = management_pair_with_registration(
+            "fe80::3/128",
+            "fe80::2/128",
+            Some(("10.123.123.3", "10.123.123.2")),
+        )
+        .await;
+        let regranted = uuid::Uuid::new_v4();
+        let removed = uuid::Uuid::new_v4();
+        let remove = |user: uuid::Uuid| {
+            ManagementPacket::RemoveUserPacket(RemoveUserCommandPacket {
+                header: ManagementPacketHeader::new(
+                    std::mem::size_of::<RemoveUserCommand>() as u16,
+                    0,
+                    1,
+                    PacketType::RemoveUser,
+                ),
+                command: RemoveUserCommand {
+                    user_uuid: user.as_u128(),
+                },
+            })
+        };
+        server.send_packet(remove(regranted));
+        server.send_packet(remove(removed));
+        server.cancel_queued_user_removal(regranted);
+        assert_eq!(server.pending_packets.len(), 1);
+
+        answer_discovery_probe(&mut charger).await;
+        assert!(deliver_one(&mut server).await.is_empty());
+        let delivered = deliver_one(&mut charger).await;
+        assert_eq!(
+            RemoveUserCommandPacket::removed_user(&delivered),
+            Some(removed)
+        );
     }
 
     #[actix_web::test]

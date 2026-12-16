@@ -33,6 +33,7 @@ async fn check_recovery_token(
 
     let valid = match recovery_tokens
         .filter(id.eq(token))
+        .filter(created.ge(crate::routes::auth::recovery::recovery_token_cutoff()))
         .get_result::<RecoveryToken>(&mut conn)
         .await
     {

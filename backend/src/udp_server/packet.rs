@@ -103,6 +103,22 @@ pub struct RemoveUserCommandPacket {
     pub command: RemoveUserCommand,
 }
 
+impl RemoveUserCommandPacket {
+    /// The user removed by `data`, if it is a `RemoveUser` packet.
+    pub fn removed_user(data: &[u8]) -> Option<uuid::Uuid> {
+        let header_size = std::mem::size_of::<ManagementPacketHeader>();
+        if data.len() < std::mem::size_of::<Self>()
+            || data[..2] != 0x1234u16.to_ne_bytes()
+            || data[std::mem::offset_of!(ManagementPacketHeader, p_type)]
+                != PacketType::RemoveUser as u8
+        {
+            return None;
+        }
+        let user = data[header_size..header_size + 16].try_into().ok()?;
+        Some(uuid::Uuid::from_u128(u128::from_ne_bytes(user)))
+    }
+}
+
 #[derive(PartialEq, Eq, Hash, Debug, Clone, Copy, Serialize)]
 #[repr(C, packed)]
 pub struct OldManagementResponse {

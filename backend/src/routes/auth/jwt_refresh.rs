@@ -7,7 +7,7 @@ use actix_web::{
     web, HttpRequest, HttpResponse, Responder,
 };
 use chrono::Utc;
-use db_connector::models::{refresh_tokens::RefreshToken, users::User};
+use db_connector::models::refresh_tokens::RefreshToken;
 use diesel::{result::Error::NotFound, QueryDsl};
 use diesel_async::RunQueryDsl as _;
 use jsonwebtoken::{decode, DecodingKey, Validation};
@@ -19,7 +19,7 @@ use crate::{
         session_scope::{response_with_cookies, SessionScope},
         token_claims::TokenClaims,
     },
-    routes::auth::login::create_session_cookies,
+    routes::auth::login::{create_session_cookies, SessionCheck},
     utils::get_connection,
     AppState,
 };
@@ -44,11 +44,12 @@ pub fn extract_token(token: String, jwt_secret: &str) -> actix_web::Result<(uuid
     Ok((session_id, claims.exp))
 }
 
-/// Validate the refresh token of `scope` and consume it.
+/// Validate the refresh token of `scope`. Returns the token id and its user.
+/// The token is consumed by `create_session_cookies` with `SessionCheck::Rotate`.
 pub(crate) async fn validate_token(
     req: &HttpRequest,
     scope: SessionScope,
-) -> actix_web::Result<User> {
+) -> actix_web::Result<(uuid::Uuid, uuid::Uuid)> {
     let token = match get_token(req, scope.refresh_cookie_name()) {
         Some(token) => token,
         None => return Err(ErrorUnauthorized("Refresh-Token is missing")),
@@ -78,26 +79,25 @@ pub(crate) async fn validate_token(
         return Err(ErrorUnauthorized("Session belongs to another account"));
     }
 
-    // Only delete the token after we've confirmed it exists and is valid.
-    // `delete_refresh_token` acquires its own connection internally, so we
-    // explicitly drop the lookup connection above before crossing this
-    // await boundary.
-    delete_refresh_token(token_id, state).await?;
+    Ok((token_id, refresh_token.user_id))
+}
 
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::users::dsl::*;
-
-    let user: User = match users
-        .find(refresh_token.user_id)
-        .get_result(&mut conn)
-        .await
-    {
-        Ok(user) => user,
-        Err(NotFound) => return Err(Error::UserDoesNotExist.into()),
-        Err(_err) => return Err(Error::InternalError.into()),
-    };
-
-    Ok(user)
+/// Consume the refresh token of `scope` and issue a new session in `new_scope`.
+pub(crate) async fn rotate_session(
+    req: &HttpRequest,
+    scope: SessionScope,
+    new_scope: impl FnOnce(uuid::Uuid) -> SessionScope,
+) -> actix_web::Result<(uuid::Uuid, [String; 2])> {
+    let state = req.app_data::<web::Data<AppState>>().unwrap();
+    let (token_id, user_id) = validate_token(req, scope).await?;
+    let cookies = create_session_cookies(
+        state,
+        user_id,
+        new_scope(user_id),
+        SessionCheck::Rotate(token_id),
+    )
+    .await?;
+    Ok((user_id, cookies))
 }
 
 pub async fn delete_refresh_token(
@@ -130,20 +130,15 @@ pub async fn delete_refresh_token(
     )
 )]
 #[get("/jwt_refresh")]
-pub async fn jwt_refresh(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> actix_web::Result<impl Responder> {
+pub async fn jwt_refresh(req: HttpRequest) -> actix_web::Result<impl Responder> {
     let scope = SessionScope::from_request(&req)?;
-    let user = match validate_token(&req, scope).await {
-        Ok(u) => u,
+    let cookies = match rotate_session(&req, scope, |_| scope).await {
+        Ok((_, cookies)) => cookies,
         Err(err) => {
             log::error!("JWT-Refresh failed: {err}");
             return clear_session(err, scope);
         }
     };
-
-    let cookies = create_session_cookies(&state, user.id, scope).await?;
 
     Ok(response_with_cookies(cookies).body(""))
 }
@@ -331,5 +326,29 @@ mod tests {
 
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), 401);
+    }
+
+    #[actix_web::test]
+    async fn concurrent_refreshes_consume_token_once() {
+        let app = App::new().configure(configure).service(jwt_refresh);
+        let app = test::init_service(app).await;
+
+        let (mut user, _) = TestUser::random().await;
+        user.login().await;
+        let token = user.get_refresh_token().to_owned();
+
+        let responses = futures_util::future::join_all((0..5).map(|_| {
+            let req = TestRequest::get()
+                .uri("/jwt_refresh")
+                .cookie(Cookie::new("refresh_token", token.clone()))
+                .to_request();
+            test::call_service(&app, req)
+        }))
+        .await;
+        let succeeded = responses
+            .iter()
+            .filter(|resp| resp.status().is_success())
+            .count();
+        assert_eq!(succeeded, 1);
     }
 }

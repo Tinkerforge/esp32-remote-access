@@ -23,9 +23,9 @@ use std::{
 };
 
 use actix_web::{put, web, HttpRequest, HttpResponse, Responder};
-use db_connector::models::{allowed_users::AllowedUser, users::User};
-use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use db_connector::models::users::User;
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _};
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -33,11 +33,10 @@ use utoipa::ToSchema;
 use crate::{
     error::Error,
     rate_limit::ChargerRateLimiter,
-    routes::{auth::login::FindBy, user::get_user_id},
     udp_server::management::reconnect_user_sessions,
     utils::{
-        get_charger_by_uid, get_charger_from_db, get_connection, parse_uuid,
-        update_charger_state_change,
+        get_charger_by_uid, get_charger_from_db, get_connection, lock_charger, parse_uuid,
+        revoke_access, update_charger_state_change,
     },
     AppState, BridgeState,
 };
@@ -92,192 +91,141 @@ pub struct ManagementResponseSchema {
     pub uuid: Option<String>,
 }
 
+/// Look up a user configured on the charger. Returns `None` for malformed or
+/// unknown users. Database errors are returned so they are not mistaken for
+/// removed users.
 async fn identify_configured_user(
     user: &ConfiguredUser,
-    state: &web::Data<AppState>,
-) -> Option<uuid::Uuid> {
-    let user_id = if let Some(email) = &user.email {
-        match get_user_id(state, FindBy::Email(email.to_string().to_lowercase())).await {
-            Ok(u) => u,
-            Err(_err) => return None,
-        }
+    conn: &mut AsyncPgConnection,
+) -> Result<Option<uuid::Uuid>, Error> {
+    use db_connector::schema::users::dsl as users;
+
+    let query = if let Some(email) = &user.email {
+        users::users
+            .filter(users::email.eq(email.to_lowercase()))
+            .select(users::id)
+            .into_boxed()
     } else if let Some(user_id) = &user.user_id {
-        let user_id = match parse_uuid(user_id) {
-            Ok(u) => u,
-            Err(_err) => return None,
+        let Ok(user_id) = parse_uuid(user_id) else {
+            return Ok(None);
         };
-        match get_user_id(state, FindBy::Uuid(user_id)).await {
-            Ok(u) => u,
-            Err(_err) => return None,
-        }
+        users::users
+            .filter(users::id.eq(user_id))
+            .select(users::id)
+            .into_boxed()
     } else {
-        return None;
+        return Ok(None);
     };
 
-    Some(user_id)
+    Ok(query.first::<uuid::Uuid>(conn).await.optional()?)
 }
 
-async fn update_configured_users(
+struct IdentifiedUser {
+    id: uuid::Uuid,
+    name: Option<String>,
+    known: bool,
+}
+
+/// Resolve the users configured on the charger. Returns `None` for the old
+/// API, which does not report users.
+async fn identify_configured_users(
     state: &web::Data<AppState>,
-    bridge_state: &web::Data<BridgeState<'_>>,
-    charger_id: uuid::Uuid,
     data: &ManagementDataVersion,
-) -> actix_web::Result<(Vec<i32>, Vec<String>, Vec<String>)> {
-    let configured_users = if let ManagementDataVersion::V2(data) = data {
-        // Get uuids of configured users on wallbox
-        let mut configured_users: Vec<uuid::Uuid> = Vec::new();
-        for user in data.configured_users.iter() {
-            let user_id = match identify_configured_user(user, state).await {
-                Some(u) => u,
-                // Users could probe if a user is configured on the charger
-                // So we add a random uuid to the list
-                None => {
-                    configured_users.push(uuid::Uuid::new_v4());
-                    continue;
-                }
-            };
-
-            if let Some(name) = user.name.clone() {
-                // Update name of charger for each user. The handle is scoped
-                // to just this query and dropped before we loop.
-                let mut conn = get_connection(state).await?;
-                use db_connector::schema::allowed_users::dsl as allowed_users;
-                match diesel::update(
-                    allowed_users::allowed_users
-                        .filter(allowed_users::user_id.eq(user_id))
-                        .filter(allowed_users::charger_id.eq(charger_id)),
-                )
-                .set(allowed_users::name.eq(name))
-                .execute(&mut conn)
-                .await
-                {
-                    Ok(_) => {}
-                    Err(NotFound) => {}
-                    Err(_) => return Err(Error::InternalError.into()),
-                }
-            }
-
-            configured_users.push(user_id);
-        }
-
-        // Delete allowed users not configured on the charger
-        let configured_users_cpy = configured_users.clone();
-        let deleted_users: Vec<uuid::Uuid> = {
-            let mut conn = get_connection(state).await?;
-            use db_connector::schema::allowed_users::dsl as allowed_users;
-
-            let users_to_delete: Vec<uuid::Uuid> = match allowed_users::allowed_users
-                .filter(allowed_users::charger_id.eq(&charger_id))
-                .filter(allowed_users::user_id.ne_all(&configured_users_cpy))
-                .select(AllowedUser::as_select())
-                .load(&mut conn)
-                .await
-            {
-                Ok(v) => v.into_iter().map(|u: AllowedUser| u.user_id).collect(),
-                Err(NotFound) => Vec::new(),
-                Err(_err) => return Err(Error::InternalError.into()),
-            };
-
-            match diesel::delete(
-                allowed_users::allowed_users
-                    .filter(allowed_users::charger_id.eq(&charger_id))
-                    .filter(allowed_users::user_id.ne_all(configured_users_cpy)),
-            )
-            .execute(&mut conn)
-            .await
-            {
-                Ok(_) => {}
-                Err(NotFound) => {}
-                Err(_err) => return Err(Error::InternalError.into()),
-            }
-            users_to_delete
-        };
-
-        if !deleted_users.is_empty() {
-            let mut conn = get_connection(state).await?;
-            use db_connector::schema::wg_keys::dsl as wg_keys;
-
-            diesel::delete(
-                wg_keys::wg_keys
-                    .filter(wg_keys::charger_id.eq(&charger_id))
-                    .filter(wg_keys::user_id.eq_any(&deleted_users)),
-            )
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-            drop(conn);
-            for user_id in deleted_users {
-                bridge_state
-                    .state_update_clients
-                    .send(
-                        user_id,
-                        crate::routes::charger::get_devices::StateUpdateMessage::DeviceRemoved {
-                            charger_id: charger_id.to_string(),
-                        },
-                    )
-                    .await;
-            }
-        }
-
-        // Get uuid of configured users on the server
-        let server_users: Vec<uuid::Uuid> = {
-            let mut conn = get_connection(state).await?;
-            use db_connector::schema::allowed_users::dsl as allowed_users;
-
-            match allowed_users::allowed_users
-                .filter(allowed_users::charger_id.eq(&charger_id))
-                .select(AllowedUser::as_select())
-                .load(&mut conn)
-                .await
-            {
-                Ok(u) => u.into_iter().map(|u: AllowedUser| u.user_id).collect(),
-                Err(NotFound) => Vec::new(),
-                Err(_err) => return Err(Error::InternalError.into()),
-            }
-        };
-
-        // Resolve the E-Mail for each user
-        let server_users_clone = server_users.clone();
-        let server_users: Vec<User> = {
-            let mut conn = get_connection(state).await?;
-            use db_connector::schema::users::dsl::*;
-
-            match users
-                .filter(id.eq_any(&server_users_clone))
-                .select(User::as_select())
-                .load(&mut conn)
-                .await
-            {
-                Ok(u) => u,
-                Err(NotFound) => Vec::new(),
-                Err(_err) => return Err(Error::InternalError.into()),
-            }
-        };
-
-        // Used by the old api
-        // TODO: Deprecate this
-        let mut common_users_old = Vec::new();
-        // Used by the new api
-        let mut common_users_emails = Vec::new();
-        let mut common_users_uuids = Vec::new();
-        for u in configured_users.iter() {
-            if let Some(idx) = server_users.iter().position(|su| su.id == *u) {
-                common_users_emails.push(server_users[idx].email.clone());
-                common_users_uuids.push(server_users[idx].id.to_string());
-                common_users_old.push(1);
-            } else {
-                common_users_emails.push(String::new());
-                common_users_uuids.push(String::new());
-                common_users_old.push(0)
-            }
-        }
-
-        (common_users_old, common_users_emails, common_users_uuids)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new())
+) -> Result<Option<Vec<IdentifiedUser>>, Error> {
+    let ManagementDataVersion::V2(data) = data else {
+        return Ok(None);
     };
 
-    Ok(configured_users)
+    let mut conn = get_connection(state).await.map_err(Error::from)?;
+    let mut configured_users = Vec::with_capacity(data.configured_users.len());
+    for user in data.configured_users.iter() {
+        configured_users.push(match identify_configured_user(user, &mut conn).await? {
+            Some(id) => IdentifiedUser {
+                id,
+                name: user.name.clone(),
+                known: true,
+            },
+            // Users could probe if a user is configured on the charger
+            // So we add a random uuid to the list
+            None => IdentifiedUser {
+                id: uuid::Uuid::new_v4(),
+                name: None,
+                known: false,
+            },
+        });
+    }
+    Ok(Some(configured_users))
+}
+
+type ConfiguredUsersResponse = (Vec<i32>, Vec<String>, Vec<String>);
+
+/// Bring the grants of the charger in line with the users configured on it.
+/// Returns the users whose access was removed. The caller must hold the
+/// charger lock.
+async fn reconcile_configured_users(
+    conn: &mut AsyncPgConnection,
+    charger_id: uuid::Uuid,
+    configured_users: &[IdentifiedUser],
+) -> Result<(Vec<uuid::Uuid>, ConfiguredUsersResponse), Error> {
+    use db_connector::schema::allowed_users::dsl as allowed_users;
+    use db_connector::schema::users::dsl as users;
+
+    for user in configured_users.iter().filter(|u| u.known) {
+        if let Some(name) = &user.name {
+            // Update name of charger for each user.
+            diesel::update(
+                allowed_users::allowed_users
+                    .filter(allowed_users::user_id.eq(user.id))
+                    .filter(allowed_users::charger_id.eq(charger_id)),
+            )
+            .set(allowed_users::name.eq(name))
+            .execute(conn)
+            .await?;
+        }
+    }
+
+    // Delete allowed users not configured on the charger
+    let configured_ids: Vec<uuid::Uuid> = configured_users.iter().map(|u| u.id).collect();
+    let deleted_users: Vec<uuid::Uuid> = allowed_users::allowed_users
+        .filter(allowed_users::charger_id.eq(charger_id))
+        .filter(allowed_users::user_id.ne_all(&configured_ids))
+        .select(allowed_users::user_id)
+        .load(conn)
+        .await?;
+    if !deleted_users.is_empty() {
+        revoke_access(conn, charger_id, &deleted_users).await?;
+    }
+
+    // Resolve the E-Mail for each user configured on the server
+    let server_users: Vec<User> = allowed_users::allowed_users
+        .inner_join(users::users)
+        .filter(allowed_users::charger_id.eq(charger_id))
+        .select(User::as_select())
+        .load(conn)
+        .await?;
+
+    // Used by the old api
+    // TODO: Deprecate this
+    let mut common_users_old = Vec::new();
+    // Used by the new api
+    let mut common_users_emails = Vec::new();
+    let mut common_users_uuids = Vec::new();
+    for u in configured_ids.iter() {
+        if let Some(server_user) = server_users.iter().find(|su| su.id == *u) {
+            common_users_emails.push(server_user.email.clone());
+            common_users_uuids.push(server_user.id.to_string());
+            common_users_old.push(1);
+        } else {
+            common_users_emails.push(String::new());
+            common_users_uuids.push(String::new());
+            common_users_old.push(0)
+        }
+    }
+
+    Ok((
+        deleted_users,
+        (common_users_old, common_users_emails, common_users_uuids),
+    ))
 }
 
 /// Route for the charger to be identifiable via the ip.
@@ -357,45 +305,66 @@ pub async fn management(
         }
     });
 
-    let ipv6_support_changed =
-        crate::firmware::supports_ipv6_tunnel(
-            device.device_type.as_deref(),
-            &device.firmware_version,
-        ) != crate::firmware::supports_ipv6_tunnel(device_type.as_deref(), &fw_version);
+    let supports_ipv6 = crate::firmware::supports_ipv6_tunnel(device_type.as_deref(), &fw_version);
+    // A failed lookup aborts the report instead of revoking the user.
+    let identified_users = identify_configured_users(&state, &data.data).await?;
 
-    {
-        let mut conn = get_connection(&state).await?;
-        let result = if let Some(m) = mtu {
-            diesel::update(chargers::chargers)
-                .filter(chargers::id.eq(charger_id))
-                .set((
-                    chargers::firmware_version.eq(fw_version),
-                    chargers::webinterface_port.eq(port as i32),
-                    chargers::device_type.eq(device_type),
-                    chargers::mtu.eq(m as i32),
-                ))
-                .execute(&mut conn)
-                .await
-        } else {
-            diesel::update(chargers::chargers)
-                .filter(chargers::id.eq(charger_id))
-                .set((
-                    chargers::firmware_version.eq(fw_version),
-                    chargers::webinterface_port.eq(port as i32),
-                    chargers::device_type.eq(device_type),
-                ))
-                .execute(&mut conn)
-                .await
-        };
+    // Grants hold this lock from their transaction through their notification,
+    // so revocations are announced before a concurrent regrant can be.
+    let ordering = bridge_state
+        .state_update_clients
+        .lock_charger_updates(charger_id)
+        .await;
 
-        match result {
-            Ok(_) => {}
-            Err(_err) => {
-                log::error!("Error while updating charger: {_err}");
-                return Err(Error::InternalError.into());
+    // One locked transaction keeps metadata and access state from overlapping
+    // reports apart.
+    let mut conn = get_connection(&state).await?;
+    let (ipv6_support_changed, reconciled) = conn
+        .transaction::<_, Error, _>(async |conn| {
+            let current = lock_charger(conn, charger_id)
+                .await
+                .map_err(|err| match err {
+                    Error::ChargerDoesNotExist => Error::ChargerCredentialsWrong,
+                    err => err,
+                })?;
+            if current.password != device.password {
+                return Err(Error::ChargerCredentialsWrong);
             }
-        }
-    }
+            let ipv6_support_changed = crate::firmware::supports_ipv6_tunnel(
+                current.device_type.as_deref(),
+                &current.firmware_version,
+            ) != supports_ipv6;
+
+            let update = diesel::update(chargers::chargers.find(charger_id));
+            if let Some(m) = mtu {
+                update
+                    .set((
+                        chargers::firmware_version.eq(fw_version),
+                        chargers::webinterface_port.eq(port as i32),
+                        chargers::device_type.eq(device_type),
+                        chargers::mtu.eq(m as i32),
+                    ))
+                    .execute(conn)
+                    .await?;
+            } else {
+                update
+                    .set((
+                        chargers::firmware_version.eq(fw_version),
+                        chargers::webinterface_port.eq(port as i32),
+                        chargers::device_type.eq(device_type),
+                    ))
+                    .execute(conn)
+                    .await?;
+            }
+
+            let reconciled = match &identified_users {
+                Some(users) => Some(reconcile_configured_users(conn, charger_id, users).await?),
+                None => None,
+            };
+            Ok((ipv6_support_changed, reconciled))
+        })
+        .await?;
+    drop(conn);
 
     if ipv6_support_changed {
         // Reconnects must not retain the previous firmware's IPv6 policy.
@@ -407,8 +376,17 @@ pub async fn management(
         .await;
     }
 
-    let configured_users =
-        update_configured_users(&state, &bridge_state, charger_id, &data.data).await?;
+    let configured_users = match reconciled {
+        Some((deleted_users, configured_users)) => {
+            bridge_state
+                .state_update_clients
+                .send_device_removed_locked(&ordering, charger_id, deleted_users)
+                .await;
+            configured_users
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    drop(ordering);
 
     {
         let mut map = bridge_state.undiscovered_devices.lock().await;

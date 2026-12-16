@@ -67,17 +67,69 @@ pub enum StateUpdateMessage {
     GroupingsChanged,
 }
 
+pub(crate) type ChargerUpdatesGuard<'a> = futures_util::lock::MutexGuard<'a, ()>;
+
 /// Each tab has its own bounded queue. Updates are queued before fetching the
 /// initial list, and only the WebSocket task writes frames, so the list always
 /// arrives first. A slow client is disconnected and reconnects with a fresh list.
-#[derive(Default)]
 pub struct StateUpdateClients {
     clients: futures_util::lock::Mutex<
         HashMap<uuid::Uuid, HashMap<uuid::Uuid, mpsc::Sender<StateUpdateMessage>>>,
     >,
+    charger_updates: Vec<futures_util::lock::Mutex<()>>,
+}
+
+impl Default for StateUpdateClients {
+    fn default() -> Self {
+        Self {
+            clients: Default::default(),
+            charger_updates: (0..64)
+                .map(|_| futures_util::lock::Mutex::new(()))
+                .collect(),
+        }
+    }
 }
 
 impl StateUpdateClients {
+    /// Hold while reading and sending updates for a charger, so updates for
+    /// the same charger reach clients in the order they were read.
+    pub(crate) async fn lock_charger_updates(
+        &self,
+        charger_id: uuid::Uuid,
+    ) -> ChargerUpdatesGuard<'_> {
+        let shard = (charger_id.as_u128() % self.charger_updates.len() as u128) as usize;
+        self.charger_updates[shard].lock().await
+    }
+
+    /// Send DeviceRemoved after the removal was committed.
+    pub(crate) async fn send_device_removed(
+        &self,
+        charger_id: uuid::Uuid,
+        user_ids: impl IntoIterator<Item = uuid::Uuid>,
+    ) {
+        let ordering = self.lock_charger_updates(charger_id).await;
+        self.send_device_removed_locked(&ordering, charger_id, user_ids)
+            .await;
+    }
+
+    /// Like `send_device_removed` for callers that already hold the lock of
+    /// `charger_id` from `lock_charger_updates`.
+    pub(crate) async fn send_device_removed_locked(
+        &self,
+        _ordering: &ChargerUpdatesGuard<'_>,
+        charger_id: uuid::Uuid,
+        user_ids: impl IntoIterator<Item = uuid::Uuid>,
+    ) {
+        for user_id in user_ids {
+            self.send(
+                user_id,
+                StateUpdateMessage::DeviceRemoved {
+                    charger_id: charger_id.to_string(),
+                },
+            )
+            .await;
+        }
+    }
     pub(crate) async fn subscribe(
         &self,
         user_id: uuid::Uuid,

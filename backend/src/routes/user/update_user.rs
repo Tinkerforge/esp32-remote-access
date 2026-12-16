@@ -21,14 +21,13 @@ use crate::{
     branding,
     error::Error,
     routes::auth::VERIFICATION_EXPIRATION_DAYS,
-    utils::{get_connection, send_email},
+    utils::{email_in_use, get_connection, lock_email, lock_user, send_email},
     AppState,
 };
-use actix_web::{error::ErrorConflict, put, web, HttpResponse, Responder};
+use actix_web::{put, web, HttpResponse, Responder};
 use askama::Template;
-use db_connector::models::users::User;
-use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel::{ExpressionMethods, QueryDsl};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -174,103 +173,88 @@ pub async fn update_user(
 
     let uid: uuid::Uuid = uid.into();
     let normalized_email = new_user.email.to_lowercase();
-    {
-        let mut conn = get_connection(&state).await?;
-        match users
-            .filter(email.eq(&normalized_email))
-            .select(User::as_select())
-            .get_result::<User>(&mut conn)
-            .await
-        {
-            Err(NotFound) => {}
-            Ok(u) => {
-                if u.id != uid {
-                    return Err(Error::UserAlreadyExists.into());
+    let exp = chrono::Utc::now()
+        .checked_add_days(chrono::Days::new(VERIFICATION_EXPIRATION_DAYS))
+        .ok_or(Error::InternalError)?
+        .naive_utc();
+
+    let mut conn = get_connection(&state).await?;
+    #[allow(unused)]
+    let (old_user, verify) = conn
+        .transaction::<_, Error, _>(async |conn| {
+            let old_user = lock_user(conn, uid).await.map_err(|err| match err {
+                Error::UserDoesNotExist => Error::Unauthorized,
+                err => err,
+            })?;
+
+            // Only set up verification if the normalized email changed.
+            let email_changed = normalized_email != old_user.email;
+            let verify = if email_changed {
+                if old_user.old_email.is_some() {
+                    return Err(Error::EmailChangePending);
                 }
+                lock_email(conn, &normalized_email).await?;
+                if email_in_use(conn, &normalized_email, Some(uid)).await? {
+                    return Err(Error::UserAlreadyExists);
+                }
+
+                // Older tokens could confirm the new address or recover the
+                // account through the previous one.
+                diesel::delete(
+                    db_connector::schema::verification::table
+                        .filter(db_connector::schema::verification::user.eq(uid)),
+                )
+                .execute(conn)
+                .await?;
+                diesel::delete(
+                    db_connector::schema::recovery_tokens::table
+                        .filter(db_connector::schema::recovery_tokens::user_id.eq(uid)),
+                )
+                .execute(conn)
+                .await?;
+
+                Some(db_connector::models::verification::Verification {
+                    id: uuid::Uuid::new_v4(),
+                    user: uid,
+                    expiration: exp,
+                })
+            } else {
+                None
+            };
+
+            diesel::update(users.find::<uuid::Uuid>(uid))
+                .set((
+                    name.eq(&new_user.name),
+                    email.eq(&normalized_email),
+                    delivery_email.eq(&new_user.email),
+                    email_verified.eq(!email_changed && old_user.email_verified),
+                    old_email.eq(if email_changed {
+                        Some(&old_user.email)
+                    } else {
+                        old_user.old_email.as_ref()
+                    }),
+                    old_delivery_email.eq(if email_changed {
+                        old_user.delivery_email.as_ref()
+                    } else {
+                        old_user.old_delivery_email.as_ref()
+                    }),
+                ))
+                .execute(conn)
+                .await?;
+            if let Some(verify) = &verify {
+                diesel::insert_into(db_connector::schema::verification::table)
+                    .values(verify)
+                    .execute(conn)
+                    .await?;
             }
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    }
+            Ok((old_user, verify))
+        })
+        .await?;
+    drop(conn);
 
-    let old_user: User = {
-        let mut conn = get_connection(&state).await?;
-        match users
-            .find::<uuid::Uuid>(uid)
-            .select(User::as_select())
-            .get_result::<User>(&mut conn)
-            .await
-        {
-            Ok(u) => u,
-            Err(NotFound) => return Err(Error::Unauthorized.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    // Only set up verification if the normalized email changed.
-    let email_changed = normalized_email != old_user.email;
-    let exp = if email_changed {
-        if old_user.old_email.is_some() {
-            return Err(ErrorConflict("Another email change is already pending."));
-        }
-
-        if let Some(expiration) =
-            chrono::Utc::now().checked_add_days(chrono::Days::new(VERIFICATION_EXPIRATION_DAYS))
-        {
-            Some(expiration.naive_utc())
-        } else {
-            return Err(Error::InternalError.into());
-        }
-    } else {
-        None
-    };
-
-    {
-        let mut conn = get_connection(&state).await?;
-
-        // Update user fields
-        let updated = diesel::update(users.find::<uuid::Uuid>(uid))
-            .set((
-                name.eq(&new_user.name),
-                email.eq(&normalized_email),
-                delivery_email.eq(&new_user.email),
-                email_verified.eq(!email_changed && old_user.email_verified),
-                old_email.eq(if email_changed {
-                    Some(&old_user.email)
-                } else {
-                    old_user.old_email.as_ref()
-                }),
-                old_delivery_email.eq(if email_changed {
-                    old_user.delivery_email.as_ref()
-                } else {
-                    old_user.old_delivery_email.as_ref()
-                }),
-            ))
-            .execute(&mut conn)
-            .await;
-        match updated {
-            Ok(_) => {}
-            Err(NotFound) => return Err(Error::Unauthorized.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    }
-
-    if let Some(exp) = exp {
-        let verify = db_connector::models::verification::Verification {
-            id: uuid::Uuid::new_v4(),
-            user: uid,
-            expiration: exp,
-        };
-
-        // Insert verification record
-        {
-            let mut conn = get_connection(&state).await?;
-            use db_connector::schema::verification::dsl::*;
-            diesel::insert_into(verification)
-                .values(&verify)
-                .execute(&mut conn)
-                .await
-                .map_err(|_| Error::InternalError)?;
-        }
+    if let Some(verify) = verify {
+        #[cfg(test)]
+        let _ = verify;
 
         #[cfg(not(test))]
         {
@@ -324,6 +308,7 @@ pub mod tests {
     };
     use actix_web::{cookie::Cookie, test, App};
     use db_connector::test_connection_pool;
+    use diesel::SelectableHelper;
     use diesel_async::RunQueryDsl as _AsyncRunQueryDsl;
 
     pub async fn update_test_user(token: String, update: UpdateUserSchema) {

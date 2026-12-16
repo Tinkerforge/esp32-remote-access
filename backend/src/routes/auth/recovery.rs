@@ -1,9 +1,10 @@
 use std::str::FromStr;
 
 use actix_web::{error::ErrorBadRequest, post, web, HttpResponse, Responder};
+use chrono::{TimeDelta, Utc};
 use db_connector::models::recovery_tokens::RecoveryToken;
 use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -11,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     error::Error,
     routes::auth::register::hash_key,
-    utils::{get_connection, notify_state_change},
+    utils::{get_connection, lock_user, notify_state_change},
     AppState, BridgeState,
 };
 
@@ -31,71 +32,27 @@ pub struct RecoverySchema {
     reused_secret: bool,
 }
 
+/// Oldest `created` timestamp of a recovery token that is still valid.
+pub(crate) fn recovery_token_cutoff() -> i64 {
+    (Utc::now() - TimeDelta::hours(crate::RECOVERY_TOKEN_LIFETIME_HOURS)).timestamp()
+}
+
 async fn get_user_id(state: &web::Data<AppState>, recovery_key: Uuid) -> actix_web::Result<Uuid> {
-    let token: RecoveryToken = {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::recovery_tokens::dsl::*;
-
-        match recovery_tokens
-            .filter(id.eq(recovery_key))
-            .select(RecoveryToken::as_select())
-            .get_result(&mut conn)
-            .await
-        {
-            Ok(t) => t,
-            // Provide a clearer error than generic Unauthorized when the token does not exist or was already used.
-            Err(NotFound) => return Err(Error::InvalidRecoveryToken.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
     let mut conn = get_connection(state).await?;
     use db_connector::schema::recovery_tokens::dsl::*;
 
-    match diesel::delete(recovery_tokens.find(recovery_key))
-        .execute(&mut conn)
+    match recovery_tokens
+        .filter(id.eq(recovery_key))
+        .filter(created.ge(recovery_token_cutoff()))
+        .select(RecoveryToken::as_select())
+        .get_result(&mut conn)
         .await
     {
-        Ok(_) => {}
-        Err(_err) => return Err(Error::InternalError.into()),
+        Ok(t) => Ok(t.user_id),
+        // Provide a clearer error than generic Unauthorized when the token does not exist or was already used.
+        Err(NotFound) => Err(Error::InvalidRecoveryToken.into()),
+        Err(_err) => Err(Error::InternalError.into()),
     }
-
-    Ok(token.user_id)
-}
-
-async fn invalidate_wg_keys(state: &web::Data<AppState>, uid: Uuid) -> actix_web::Result<()> {
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::wg_keys::dsl::*;
-
-    match diesel::delete(wg_keys.filter(user_id.eq(uid)))
-        .execute(&mut conn)
-        .await
-    {
-        Ok(_) => {}
-        Err(_err) => return Err(Error::InternalError.into()),
-    }
-    Ok(())
-}
-
-async fn invalidate_chargers(
-    state: &web::Data<AppState>,
-    bridge_state: &web::Data<BridgeState<'_>>,
-    uid: Uuid,
-) -> actix_web::Result<()> {
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::allowed_users::dsl::*;
-
-    let invalidated: Vec<Uuid> = diesel::update(allowed_users.filter(user_id.eq(uid)))
-        .set(valid.eq(false))
-        .returning(charger_id)
-        .get_results(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-    drop(conn);
-    for cid in invalidated {
-        notify_state_change(cid, state.clone(), bridge_state.clone()).await;
-    }
-    Ok(())
 }
 
 // Recover an account
@@ -119,12 +76,8 @@ pub async fn recovery(
         }
     };
 
+    // Reject unknown tokens before hashing. The token is consumed below.
     let user_id = get_user_id(&state, recovery_key).await?;
-
-    if !data.reused_secret {
-        invalidate_wg_keys(&state, user_id).await?;
-        invalidate_chargers(&state, &bridge_state, user_id).await?;
-    }
 
     let new_hash = match hash_key(data.new_login_key.clone(), &state.hasher).await {
         Ok(hash) => hash,
@@ -132,26 +85,73 @@ pub async fn recovery(
     };
 
     let mut conn = get_connection(&state).await?;
-    use db_connector::schema::users::dsl::*;
+    let invalidated = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::allowed_users::dsl as allowed_users;
+            use db_connector::schema::recovery_tokens::dsl as recovery_tokens;
+            use db_connector::schema::users::dsl::*;
+            use db_connector::schema::verification::dsl as verification;
+            use db_connector::schema::wg_keys::dsl as wg_keys;
 
-    match diesel::update(users.find(user_id))
-        .set((
-            login_key.eq(new_hash),
-            login_salt.eq(&data.new_login_salt),
-            secret.eq(&data.new_encrypted_secret),
-            secret_nonce.eq(&data.new_secret_nonce),
-            secret_salt.eq(&data.new_secret_salt),
-            // The user proved control of the email address by clicking the
-            // link in the recovery email and submitting a new password.
-            // Verify the account so they can actually log in, even if they
-            // never completed the original email verification.
-            email_verified.eq(true),
-        ))
-        .execute(&mut conn)
-        .await
-    {
-        Ok(_) => {}
-        Err(_err) => return Err(Error::InternalError.into()),
+            lock_user(conn, user_id).await?;
+            let consumed = diesel::delete(
+                recovery_tokens::recovery_tokens
+                    .filter(recovery_tokens::id.eq(recovery_key))
+                    .filter(recovery_tokens::user_id.eq(user_id))
+                    .filter(recovery_tokens::created.ge(recovery_token_cutoff())),
+            )
+            .execute(conn)
+            .await?;
+            if consumed == 0 {
+                return Err(Error::InvalidRecoveryToken);
+            }
+
+            // Grants before keys, the same order as `revoke_access`.
+            let invalidated: Vec<Uuid> = if data.reused_secret {
+                Vec::new()
+            } else {
+                let invalidated = diesel::update(
+                    allowed_users::allowed_users.filter(allowed_users::user_id.eq(user_id)),
+                )
+                .set(allowed_users::valid.eq(false))
+                .returning(allowed_users::charger_id)
+                .get_results(conn)
+                .await?;
+                diesel::delete(wg_keys::wg_keys.filter(wg_keys::user_id.eq(user_id)))
+                    .execute(conn)
+                    .await?;
+                invalidated
+            };
+
+            // The recovery link went to the current address, so a pending
+            // email change is confirmed like a verification would.
+            diesel::delete(verification::verification.filter(verification::user.eq(user_id)))
+                .execute(conn)
+                .await?;
+            diesel::update(users.find(user_id))
+                .set((
+                    login_key.eq(new_hash),
+                    login_salt.eq(&data.new_login_salt),
+                    secret.eq(&data.new_encrypted_secret),
+                    secret_nonce.eq(&data.new_secret_nonce),
+                    secret_salt.eq(&data.new_secret_salt),
+                    // The user proved control of the email address by clicking the
+                    // link in the recovery email and submitting a new password.
+                    // Verify the account so they can actually log in, even if they
+                    // never completed the original email verification.
+                    email_verified.eq(true),
+                    old_email.eq::<Option<String>>(None),
+                    old_delivery_email.eq::<Option<String>>(None),
+                ))
+                .execute(conn)
+                .await?;
+            Ok(invalidated)
+        })
+        .await?;
+    drop(conn);
+
+    for cid in invalidated {
+        notify_state_change(cid, state.clone(), bridge_state.clone()).await;
     }
 
     Ok(HttpResponse::Ok())
@@ -496,6 +496,99 @@ mod tests {
         let body = test::read_body(resp).await;
         let body_str = String::from_utf8(body.to_vec()).unwrap();
         assert!(body_str.contains("Recovery token unknown"));
+    }
+
+    #[actix_web::test]
+    async fn concurrent_recoveries_consume_token_once() {
+        let (_user, mail) = TestUser::random().await;
+        let recovery_id = start_test_recovery(&mail).await;
+
+        let app = App::new().configure(configure).service(recovery);
+        let app = test::init_service(app).await;
+
+        let responses = futures_util::future::join_all((0..3).map(|_| {
+            let body = RecoverySchema {
+                recovery_key: recovery_id.to_string(),
+                new_login_key: generate_random_bytes_len(48),
+                new_login_salt: generate_random_bytes_len(48),
+                new_encrypted_secret: generate_random_bytes_len(48),
+                new_secret_nonce: generate_random_bytes_len(24),
+                new_secret_salt: generate_random_bytes_len(48),
+                reused_secret: true,
+            };
+            let req = TestRequest::post()
+                .uri("/recovery")
+                .set_json(body)
+                .append_header(ContentType::json())
+                .to_request();
+            test::call_service(&app, req)
+        }))
+        .await;
+        let succeeded = responses
+            .iter()
+            .filter(|resp| resp.status().is_success())
+            .count();
+        assert_eq!(succeeded, 1);
+    }
+
+    #[actix_web::test]
+    async fn recovery_confirms_pending_email_change() {
+        use db_connector::models::verification::Verification;
+        use db_connector::schema::{users, verification};
+
+        let (_user, mail) = TestUser::random().await;
+        let uid = get_test_uuid(&mail).await.unwrap();
+        let previous_mail = format!("previous_{mail}");
+        let pool = test_connection_pool();
+        let mut conn = pool.get().await.unwrap();
+        diesel::update(users::table.find(uid))
+            .set((
+                users::old_email.eq(Some(&previous_mail)),
+                users::old_delivery_email.eq(Some(&previous_mail)),
+                users::email_verified.eq(false),
+            ))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        diesel::insert_into(verification::table)
+            .values(Verification::new(uid))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let recovery_id = start_test_recovery(&mail).await;
+
+        let app = test::init_service(App::new().configure(configure).service(recovery)).await;
+        let req = TestRequest::post()
+            .uri("/recovery")
+            .set_json(RecoverySchema {
+                recovery_key: recovery_id.to_string(),
+                new_login_key: generate_random_bytes_len(48),
+                new_login_salt: generate_random_bytes_len(48),
+                new_encrypted_secret: generate_random_bytes_len(48),
+                new_secret_nonce: generate_random_bytes_len(24),
+                new_secret_salt: generate_random_bytes_len(48),
+                reused_secret: true,
+            })
+            .append_header(ContentType::json())
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+        let u: User = users::table
+            .find(uid)
+            .select(User::as_select())
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert!(u.email_verified);
+        assert_eq!(u.old_email, None);
+        assert_eq!(u.old_delivery_email, None);
+        let tokens: i64 = verification::table
+            .filter(verification::user.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(tokens, 0);
     }
 
     #[actix_web::test]

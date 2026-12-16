@@ -24,7 +24,7 @@ use askama::Template;
 use chrono::Days;
 use db_connector::models::{users::User, verification::Verification};
 use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -33,7 +33,7 @@ use crate::{
     branding,
     error::Error,
     routes::auth::VERIFICATION_EXPIRATION_DAYS,
-    utils::{self, get_connection},
+    utils::{self, email_in_use, get_connection, lock_email},
     AppState,
 };
 
@@ -220,16 +220,22 @@ pub async fn register(
         use db_connector::schema::users::dsl::*;
         use db_connector::schema::verification::dsl::*;
 
-        diesel::insert_into(users)
-            .values(&user_insert)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-        diesel::insert_into(verification)
-            .values(&verify_for_db)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
+        conn.transaction::<_, Error, _>(async |conn| {
+            lock_email(conn, &user_insert.email).await?;
+            if email_in_use(conn, &user_insert.email, None).await? {
+                return Err(Error::UserAlreadyExists);
+            }
+            diesel::insert_into(users)
+                .values(&user_insert)
+                .execute(conn)
+                .await?;
+            diesel::insert_into(verification)
+                .values(&verify_for_db)
+                .execute(conn)
+                .await?;
+            Ok(())
+        })
+        .await?;
     }
 
     #[cfg(not(test))]
@@ -366,6 +372,52 @@ pub(crate) mod tests {
             Err(NotFound) => false,
             Err(err) => panic!("Something went wrong: {err}"),
         }
+    }
+
+    #[actix_web::test]
+    async fn concurrent_registrations_create_one_account() {
+        use db_connector::schema::users::dsl::*;
+        use diesel::{ExpressionMethods, QueryDsl};
+        use diesel_async::RunQueryDsl as _AsyncRunQueryDsl;
+
+        let mail = format!("concurrent_register_{}@test.invalid", uuid::Uuid::new_v4());
+        let cleanup_mail = mail.clone();
+        defer_async!(async move { delete_user(&cleanup_mail).await });
+        let app = test::init_service(App::new().configure(configure).service(register)).await;
+
+        let responses = futures_util::future::join_all((0..4).map(|_| {
+            let schema = RegisterSchema {
+                name: "Test".to_string(),
+                email: mail.clone(),
+                login_key: generate_random_bytes(),
+                login_salt: generate_random_bytes(),
+                secret: generate_random_bytes(),
+                secret_nonce: generate_random_bytes(),
+                secret_salt: generate_random_bytes(),
+            };
+            let req = test::TestRequest::post()
+                .uri("/register")
+                .insert_header(ContentType::json())
+                .set_json(schema)
+                .to_request();
+            test::call_service(&app, req)
+        }))
+        .await;
+        let succeeded = responses
+            .iter()
+            .filter(|resp| resp.status().is_success())
+            .count();
+        assert_eq!(succeeded, 1);
+
+        let pool = db_connector::test_connection_pool();
+        let mut conn = pool.get().await.unwrap();
+        let accounts: i64 = users
+            .filter(email.eq(&mail))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(accounts, 1);
     }
 
     #[actix_web::test]

@@ -21,13 +21,13 @@ use actix_web::{put, web, HttpResponse, Responder};
 use db_connector::models::device_groupings::DeviceGrouping;
 use diesel::result::Error::NotFound;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     error::Error,
-    utils::{get_connection, parse_uuid},
+    utils::{get_connection, lock_user, parse_uuid},
     AppState, BridgeState,
 };
 
@@ -76,68 +76,70 @@ pub async fn edit_grouping(
         return Err(Error::InvalidPayload.into());
     }
 
-    // First verify the grouping exists and belongs to the user
-    let grouping: DeviceGrouping = {
-        let mut conn = get_connection(&state).await?;
-        match groupings::device_groupings
-            .find(grouping_uuid)
-            .select(DeviceGrouping::as_select())
-            .get_result::<DeviceGrouping>(&mut conn)
-            .await
-        {
-            Ok(g) => g,
-            Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    // Verify ownership
-    if grouping.user_id != user_uuid {
-        return Err(Error::Unauthorized.into());
-    }
-
-    let promoting_to_default = new_is_default == Some(true) && !grouping.is_default;
-    if promoting_to_default {
-        let mut conn = get_connection(&state).await?;
-        diesel::update(groupings::device_groupings)
-            .filter(groupings::user_id.eq(user_uuid))
-            .filter(groupings::is_default.eq(true))
-            .filter(groupings::id.ne(grouping_uuid))
-            .set(groupings::is_default.eq(false))
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-    }
-
-    // Apply the update. Exactly one of the two fields is guaranteed to
-    // be present thanks to the early return above, but handling both
-    // keeps the path open for callers that want to update both at once.
     let mut conn = get_connection(&state).await?;
-    let updated_grouping: DeviceGrouping = match (new_name.as_ref(), new_is_default) {
-        (Some(name), Some(is_default)) => {
-            diesel::update(groupings::device_groupings.find(grouping_uuid))
-                .set((
-                    groupings::name.eq(name),
-                    groupings::is_default.eq(is_default),
-                ))
-                .get_result::<DeviceGrouping>(&mut conn)
+    let updated_grouping = conn
+        .transaction::<_, Error, _>(async |conn| {
+            // The user lock serializes default changes of this user.
+            lock_user(conn, user_uuid).await?;
+
+            // First verify the grouping exists and belongs to the user
+            let grouping: DeviceGrouping = groupings::device_groupings
+                .find(grouping_uuid)
+                .select(DeviceGrouping::as_select())
+                .get_result::<DeviceGrouping>(conn)
                 .await
-        }
-        (Some(name), None) => {
-            diesel::update(groupings::device_groupings.find(grouping_uuid))
-                .set(groupings::name.eq(name))
-                .get_result::<DeviceGrouping>(&mut conn)
-                .await
-        }
-        (None, Some(is_default)) => {
-            diesel::update(groupings::device_groupings.find(grouping_uuid))
-                .set(groupings::is_default.eq(is_default))
-                .get_result::<DeviceGrouping>(&mut conn)
-                .await
-        }
-        (None, None) => return Err(Error::InvalidPayload.into()),
-    }
-    .map_err(|_| Error::InternalError)?;
+                .map_err(|err| match err {
+                    NotFound => Error::ChargerDoesNotExist,
+                    err => err.into(),
+                })?;
+
+            // Verify ownership
+            if grouping.user_id != user_uuid {
+                return Err(Error::Unauthorized);
+            }
+
+            let promoting_to_default = new_is_default == Some(true) && !grouping.is_default;
+            if promoting_to_default {
+                diesel::update(groupings::device_groupings)
+                    .filter(groupings::user_id.eq(user_uuid))
+                    .filter(groupings::is_default.eq(true))
+                    .filter(groupings::id.ne(grouping_uuid))
+                    .set(groupings::is_default.eq(false))
+                    .execute(conn)
+                    .await?;
+            }
+
+            // Apply the update. Exactly one of the two fields is guaranteed to
+            // be present thanks to the early return above, but handling both
+            // keeps the path open for callers that want to update both at once.
+            let update = diesel::update(groupings::device_groupings.find(grouping_uuid));
+            let updated = match (new_name.as_ref(), new_is_default) {
+                (Some(name), Some(is_default)) => {
+                    update
+                        .set((
+                            groupings::name.eq(name),
+                            groupings::is_default.eq(is_default),
+                        ))
+                        .get_result::<DeviceGrouping>(conn)
+                        .await?
+                }
+                (Some(name), None) => {
+                    update
+                        .set(groupings::name.eq(name))
+                        .get_result::<DeviceGrouping>(conn)
+                        .await?
+                }
+                (None, Some(is_default)) => {
+                    update
+                        .set(groupings::is_default.eq(is_default))
+                        .get_result::<DeviceGrouping>(conn)
+                        .await?
+                }
+                (None, None) => return Err(Error::InvalidPayload),
+            };
+            Ok(updated)
+        })
+        .await?;
 
     drop(conn);
     super::notify_groupings_changed(user_uuid, &bridge_state).await;

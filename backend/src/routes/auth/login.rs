@@ -35,7 +35,7 @@ use crate::{
         token_claims::TokenClaims,
     },
     rate_limit::LoginRateLimiter,
-    utils::get_connection,
+    utils::{get_connection, lock_user},
     AppState,
 };
 
@@ -64,11 +64,14 @@ pub enum FindBy {
 /// tokio runtime we must not hold a connection across an await on the
 /// `HasherManager` mpsc, otherwise a backlog of registrations / logins can
 /// stall the actor entirely.
+///
+/// Returns the user as it was validated. Writes that depend on the password
+/// check must verify `login_key` is unchanged under the user lock.
 pub async fn validate_password(
     pass: &[u8],
     identifier: FindBy,
     state: &web::Data<crate::AppState>,
-) -> Result<uuid::Uuid, actix_web::Error> {
+) -> Result<User, actix_web::Error> {
     use db_connector::schema::users::dsl::*;
 
     let user: User = {
@@ -116,7 +119,7 @@ pub async fn validate_password(
         .verify_password(password_hash, pass.to_vec())
         .await
     {
-        Ok(_) => Ok(user.id),
+        Ok(_) => Ok(user),
         Err(_err) => Err(Error::WrongCredentials.into()),
     }
 }
@@ -138,8 +141,16 @@ pub async fn login(
     rate_limiter: web::Data<LoginRateLimiter>,
     req: HttpRequest,
 ) -> Result<impl Responder, actix_web::Error> {
-    let uuid = authenticate(&state, &data, &rate_limiter, &req).await?;
-    let cookies = create_session_cookies(&state, uuid, SessionScope::Legacy).await?;
+    let user = authenticate(&state, &data, &rate_limiter, &req).await?;
+    let cookies = create_session_cookies(
+        &state,
+        user.id,
+        SessionScope::Legacy,
+        SessionCheck::Login {
+            login_key: &user.login_key,
+        },
+    )
+    .await?;
 
     Ok(response_with_cookies(cookies).body(""))
 }
@@ -167,11 +178,19 @@ pub async fn account_login(
     rate_limiter: web::Data<LoginRateLimiter>,
     req: HttpRequest,
 ) -> Result<impl Responder, actix_web::Error> {
-    let uuid = authenticate(&state, &data, &rate_limiter, &req).await?;
-    let cookies = create_session_cookies(&state, uuid, SessionScope::Account(uuid)).await?;
+    let user = authenticate(&state, &data, &rate_limiter, &req).await?;
+    let cookies = create_session_cookies(
+        &state,
+        user.id,
+        SessionScope::Account(user.id),
+        SessionCheck::Login {
+            login_key: &user.login_key,
+        },
+    )
+    .await?;
 
     Ok(response_with_cookies(cookies).json(AccountSessionResponse {
-        id: uuid.to_string(),
+        id: user.id.to_string(),
     }))
 }
 
@@ -180,11 +199,19 @@ async fn authenticate(
     data: &LoginSchema,
     rate_limiter: &LoginRateLimiter,
     req: &HttpRequest,
-) -> Result<uuid::Uuid, actix_web::Error> {
+) -> Result<User, actix_web::Error> {
     let email = data.email.to_lowercase();
     rate_limiter.check(email.clone(), req)?;
 
     validate_password(&data.login_key, FindBy::Email(email), state).await
+}
+
+/// What must still hold when a session is issued.
+pub enum SessionCheck<'a> {
+    /// The user's login key hash is still the one the password was checked against.
+    Login { login_key: &'a str },
+    /// The refresh token with this id still exists and is consumed.
+    Rotate(uuid::Uuid),
 }
 
 /// Create the access and refresh cookies for a new session of `user_id`.
@@ -192,6 +219,7 @@ pub async fn create_session_cookies(
     state: &web::Data<AppState>,
     user_id: uuid::Uuid,
     scope: SessionScope,
+    check: SessionCheck<'_>,
 ) -> actix_web::Result<[String; 2]> {
     let now = Utc::now();
     let iat = now.timestamp() as usize;
@@ -220,7 +248,7 @@ pub async fn create_session_cookies(
         token,
         Duration::minutes(MAX_TOKEN_AGE_MINUTES),
     );
-    let refresh_cookie = create_refresh_token(state, user_id, scope).await?;
+    let refresh_cookie = create_refresh_token(state, user_id, scope, check).await?;
 
     Ok([access_cookie, refresh_cookie])
 }
@@ -229,6 +257,7 @@ pub async fn create_refresh_token(
     state: &web::Data<AppState>,
     user_id: uuid::Uuid,
     scope: SessionScope,
+    check: SessionCheck<'_>,
 ) -> actix_web::Result<String> {
     let token_id = uuid::Uuid::new_v4();
 
@@ -249,6 +278,7 @@ pub async fn create_refresh_token(
     // Prune and insert atomically, serializing issuance for this account even
     // across server processes. Always reserve a slot for the new token so login
     // succeeds at the limit, including when many tokens share an expiration.
+    // Logout and password checks take the same user lock.
     {
         let mut conn = get_connection(state).await?;
         use db_connector::schema::refresh_tokens::dsl as refresh_tokens;
@@ -258,16 +288,27 @@ pub async fn create_refresh_token(
             user_id,
             expiration: exp as i64,
         };
-        conn.transaction::<_, diesel::result::Error, _>(async |conn| {
-            use db_connector::schema::users::dsl as users;
-
-            users::users
-                .find(user_id)
-                .select(users::id)
-                .for_update()
-                .first::<uuid::Uuid>(conn)
-                .await?;
-
+        conn.transaction::<_, Error, _>(async |conn| {
+            let user = lock_user(conn, user_id).await?;
+            match check {
+                SessionCheck::Login { login_key } => {
+                    if user.login_key != login_key || !user.email_verified {
+                        return Err(Error::WrongCredentials);
+                    }
+                }
+                SessionCheck::Rotate(old_token) => {
+                    let consumed = diesel::delete(
+                        refresh_tokens::refresh_tokens
+                            .find(old_token)
+                            .filter(refresh_tokens::user_id.eq(user_id)),
+                    )
+                    .execute(conn)
+                    .await?;
+                    if consumed == 0 {
+                        return Err(Error::SessionDoesNotExist);
+                    }
+                }
+            }
             // All refresh tokens have the same lifetime, so expiration orders
             // them by issuance time. UUID breaks ties within the same second.
             let old_tokens = diesel::alias!(db_connector::schema::refresh_tokens as old_tokens);
@@ -293,8 +334,7 @@ pub async fn create_refresh_token(
 
             Ok(())
         })
-        .await
-        .map_err(|_| Error::InternalError)?;
+        .await?;
     }
 
     let token = match jsonwebtoken::encode(
@@ -375,6 +415,13 @@ pub(crate) mod tests {
             .0
     }
 
+    async fn stored_login_key(state: &web::Data<AppState>, uid: uuid::Uuid) -> String {
+        crate::routes::user::get_user(state, uid)
+            .await
+            .unwrap()
+            .login_key
+    }
+
     #[actix_web::test]
     async fn refresh_token_limit_preserves_sessions_below_capacity() {
         let (user, _) = TestUser::random().await;
@@ -388,11 +435,17 @@ pub(crate) mod tests {
         )
         .await;
         let mut expected: HashSet<_> = tokens.iter().map(|token| token.id).collect();
+        let key = stored_login_key(&state, uid).await;
 
         for _ in 0..3 {
-            let cookie = create_refresh_token(&state, uid, SessionScope::Legacy)
-                .await
-                .unwrap();
+            let cookie = create_refresh_token(
+                &state,
+                uid,
+                SessionScope::Legacy,
+                SessionCheck::Login { login_key: &key },
+            )
+            .await
+            .unwrap();
             expected.insert(refresh_cookie_id(&cookie, &state));
         }
 
@@ -452,9 +505,15 @@ pub(crate) mod tests {
             (0..MAX_REFRESH_TOKENS_PER_USER).map(|_| expiration),
         )
         .await;
-        let cookie = create_refresh_token(&state, uid, SessionScope::Legacy)
-            .await
-            .unwrap();
+        let key = stored_login_key(&state, uid).await;
+        let cookie = create_refresh_token(
+            &state,
+            uid,
+            SessionScope::Legacy,
+            SessionCheck::Login { login_key: &key },
+        )
+        .await
+        .unwrap();
         let mut current_id = refresh_cookie_id(&cookie, &state);
         let mut current_token = Cookie::parse(cookie).unwrap().value().to_owned();
         let mut expected = refresh_token_ids(&state, uid).await;
@@ -505,12 +564,14 @@ pub(crate) mod tests {
             (0..MAX_REFRESH_TOKENS_PER_USER).map(|_| expiration),
         )
         .await;
+        let key = stored_login_key(&state, uid).await;
 
         let results = futures_util::future::join_all((0..20).map(|i| {
             create_refresh_token(
                 if i % 2 == 0 { &state } else { &other_state },
                 uid,
                 SessionScope::Legacy,
+                SessionCheck::Login { login_key: &key },
             )
         }))
         .await;

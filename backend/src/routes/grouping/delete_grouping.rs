@@ -21,13 +21,13 @@ use actix_web::{delete, web, HttpResponse, Responder};
 use db_connector::models::device_groupings::DeviceGrouping;
 use diesel::result::Error::NotFound;
 use diesel::{QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     error::Error,
-    utils::{get_connection, parse_uuid},
+    utils::{get_connection, lock_user, parse_uuid},
     AppState, BridgeState,
 };
 
@@ -62,33 +62,34 @@ pub async fn delete_grouping(
     let grouping_uuid = parse_uuid(&payload.grouping_id)?;
     let user_uuid: uuid::Uuid = user_id.into();
 
-    // First verify the grouping exists and belongs to the user
-    let grouping: DeviceGrouping = {
-        let mut conn = get_connection(&state).await?;
-        match groupings::device_groupings
+    // The user lock orders this against account deletion, which also removes
+    // grouping members.
+    let mut conn = get_connection(&state).await?;
+    conn.transaction::<_, Error, _>(async |conn| {
+        lock_user(conn, user_uuid).await?;
+
+        let grouping: DeviceGrouping = groupings::device_groupings
             .find(grouping_uuid)
             .select(DeviceGrouping::as_select())
-            .get_result::<DeviceGrouping>(&mut conn)
+            .get_result::<DeviceGrouping>(conn)
             .await
-        {
-            Ok(g) => g,
-            Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
+            .map_err(|err| match err {
+                NotFound => Error::ChargerDoesNotExist,
+                err => err.into(),
+            })?;
+
+        // Verify ownership
+        if grouping.user_id != user_uuid {
+            return Err(Error::Unauthorized);
         }
-    };
 
-    // Verify ownership
-    if grouping.user_id != user_uuid {
-        return Err(Error::Unauthorized.into());
-    }
-
-    // Delete the grouping (cascade will handle members)
-    let mut conn = get_connection(&state).await?;
-    diesel::delete(groupings::device_groupings.find(grouping_uuid))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
+        // Delete the grouping (cascade will handle members)
+        diesel::delete(groupings::device_groupings.find(grouping_uuid))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
     drop(conn);
     super::notify_groupings_changed(user_uuid, &bridge_state).await;
 

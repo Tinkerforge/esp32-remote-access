@@ -28,16 +28,10 @@ use tokio::net::UdpSocket;
 use actix_ws::Session;
 pub use boringtun::*;
 use chrono::{TimeDelta, Utc};
-use db_connector::{
-    models::{
-        allowed_users::AllowedUser, chargers::Charger, users::User, verification::Verification,
-    },
-    Pool,
-};
-use diesel::result::Error::NotFound;
-use diesel::{BelongingToDsl, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::AsyncPgConnection;
+use db_connector::Pool;
+use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, AsyncPgConnection};
 use futures_util::lock::Mutex;
 use ipnetwork::IpNetwork;
 use lettre::SmtpTransport;
@@ -104,10 +98,14 @@ pub struct AppState {
     pub hasher: crate::hasher::HasherManager,
 }
 
+pub const RECOVERY_TOKEN_LIFETIME_HOURS: i64 = 6;
+
 pub async fn clean_recovery_tokens(conn: &mut AsyncPgConnection) {
     use db_connector::schema::recovery_tokens::dsl::*;
 
-    if let Some(time) = Utc::now().checked_sub_signed(TimeDelta::hours(6)) {
+    if let Some(time) =
+        Utc::now().checked_sub_signed(TimeDelta::hours(RECOVERY_TOKEN_LIFETIME_HOURS))
+    {
         diesel::delete(recovery_tokens.filter(created.lt(time.timestamp())))
             .execute(conn)
             .await
@@ -128,147 +126,192 @@ pub async fn clean_refresh_tokens(conn: &mut AsyncPgConnection) {
 const UNVERIFIED_USER_RETENTION_DAYS: i64 = 30;
 
 pub async fn clean_verification_tokens(conn: &mut AsyncPgConnection) {
+    use db_connector::schema::users::dsl as u;
+    use db_connector::schema::verification::dsl as v;
+    use diesel::BoolExpressionMethods;
+
     let now = Utc::now().naive_utc();
     // Retain expired registration tokens as a retention deadline for the account.
     // Email changes and already verified accounts still use the original expiry.
-    let awaiting_verification: Vec<uuid::Uuid> = {
-        use db_connector::schema::users::dsl as u;
-        use db_connector::schema::verification::dsl::*;
-        use diesel::BoolExpressionMethods;
+    diesel::delete(
+        v::verification.filter(v::expiration.lt(now)).filter(
+            v::expiration
+                .lt(now - TimeDelta::days(UNVERIFIED_USER_RETENTION_DAYS))
+                .or(v::user.eq_any(
+                    u::users
+                        .filter(u::email_verified.eq(true).or(u::old_email.is_not_null()))
+                        .select(u::id),
+                )),
+        ),
+    )
+    .execute(conn)
+    .await
+    .ok();
 
-        diesel::delete(
-            verification.filter(expiration.lt(now)).filter(
-                expiration
-                    .lt(now - TimeDelta::days(UNVERIFIED_USER_RETENTION_DAYS))
-                    .or(user.eq_any(
-                        u::users
-                            .filter(u::email_verified.eq(true).or(u::old_email.is_not_null()))
-                            .select(u::id),
-                    )),
-            ),
-        )
-        .execute(conn)
-        .await
-        .ok();
-
-        match verification
-            .select(Verification::as_select())
-            .load(conn)
-            .await
-        {
-            Ok(v) => v.into_iter().map(|v| v.user).collect(),
-            Err(NotFound) => Vec::new(),
-            Err(err) => {
-                log::error!("Failed to get Verification-Token from Database: {err}");
-                return;
-            }
-        }
-    };
-
+    // Tokens are only inserted while the user row is locked or together with a
+    // new user, so each decision below is rechecked under the user lock.
     // Reset all changed email addresses that timeouted
-    let users: Vec<User> = {
-        use db_connector::schema::users::dsl as users;
-
-        match users::users
-            .filter(users::id.ne_all(&awaiting_verification))
-            .filter(users::email_verified.eq(false))
-            .filter(users::old_email.is_not_null())
-            .select(User::as_select())
-            .load(conn)
-            .await
-        {
-            Ok(u) => u,
-            Err(NotFound) => Vec::new(),
-            Err(err) => {
-                log::error!("Failed to get users for cleanup: {err}");
-                return;
-            }
+    let pending_changes: Vec<uuid::Uuid> = match u::users
+        .filter(u::email_verified.eq(false))
+        .filter(u::old_email.is_not_null())
+        .filter(u::id.ne_all(v::verification.select(v::user)))
+        .select(u::id)
+        .load(conn)
+        .await
+    {
+        Ok(u) => u,
+        Err(err) => {
+            log::error!("Failed to get users for cleanup: {err}");
+            return;
         }
     };
-    for user in users.iter() {
-        use db_connector::schema::users::dsl as users;
-        let _ = diesel::update(users::users.find(&user.id))
-            .set((
-                users::email.eq(&user.old_email.as_ref().unwrap()),
-                users::delivery_email.eq(&user.old_delivery_email),
-                users::old_email.eq::<Option<String>>(None),
-                users::old_delivery_email.eq::<Option<String>>(None),
-                users::email_verified.eq(true),
-            ))
-            .execute(conn)
-            .await
-            .or_else(|e| {
-                log::error!("Failed to update user: {e}");
-                Ok::<usize, diesel::result::Error>(0)
-            });
+    for uid in pending_changes {
+        if let Err(err) = restore_old_email(conn, uid).await {
+            log::error!("Failed to update user: {err}");
+        }
     }
-
-    let awaiting_verification: Vec<uuid::Uuid> = awaiting_verification
-        .into_iter()
-        .filter(|v| !users.iter().any(|u| &u.id == v))
-        .collect();
 
     // Remove all users that are not verified and have no verification token
-    {
-        use db_connector::schema::users::dsl::*;
-
-        let _ = diesel::delete(
-            users
-                .filter(id.ne_all(awaiting_verification))
-                .filter(email_verified.eq(false)),
-        )
-        .execute(conn)
+    let unverified: Vec<uuid::Uuid> = match u::users
+        .filter(u::email_verified.eq(false))
+        .filter(u::old_email.is_null())
+        .filter(u::id.ne_all(v::verification.select(v::user)))
+        .select(u::id)
+        .load(conn)
         .await
-        .or_else(|e| {
-            log::error!("Failed to delete unverified users: {e}");
-            Ok::<usize, diesel::result::Error>(0)
-        });
+    {
+        Ok(u) => u,
+        Err(err) => {
+            log::error!("Failed to get unverified users for cleanup: {err}");
+            return;
+        }
+    };
+    for uid in unverified {
+        if let Err(err) = delete_unverified_user(conn, uid).await {
+            log::error!("Failed to delete unverified users: {err}");
+        }
     }
+}
+
+async fn has_verification_token(
+    conn: &mut AsyncPgConnection,
+    uid: uuid::Uuid,
+) -> Result<bool, diesel::result::Error> {
+    use db_connector::schema::verification::dsl::*;
+
+    diesel::select(diesel::dsl::exists(verification.filter(user.eq(uid))))
+        .get_result(conn)
+        .await
+}
+
+async fn restore_old_email(
+    conn: &mut AsyncPgConnection,
+    uid: uuid::Uuid,
+) -> Result<(), crate::error::Error> {
+    use db_connector::schema::recovery_tokens::dsl as r;
+    use db_connector::schema::users::dsl as u;
+
+    conn.transaction::<_, crate::error::Error, _>(async |conn| {
+        let user = match utils::lock_user(conn, uid).await {
+            Ok(user) => user,
+            Err(crate::error::Error::UserDoesNotExist) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let Some(old_email) = user.old_email else {
+            return Ok(());
+        };
+        if user.email_verified || has_verification_token(conn, uid).await? {
+            return Ok(());
+        }
+        utils::lock_email(conn, &old_email).await?;
+
+        diesel::update(u::users.find(uid))
+            .set((
+                u::email.eq(&old_email),
+                u::delivery_email.eq(&user.old_delivery_email),
+                u::old_email.eq::<Option<String>>(None),
+                u::old_delivery_email.eq::<Option<String>>(None),
+                u::email_verified.eq(true),
+            ))
+            .execute(conn)
+            .await?;
+        // Recovery links were sent to the address that is now dropped.
+        diesel::delete(r::recovery_tokens.filter(r::user_id.eq(uid)))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await
+}
+
+async fn delete_unverified_user(
+    conn: &mut AsyncPgConnection,
+    uid: uuid::Uuid,
+) -> Result<(), crate::error::Error> {
+    use db_connector::schema::users::dsl as u;
+
+    conn.transaction::<_, crate::error::Error, _>(async |conn| {
+        let user = match utils::lock_user(conn, uid).await {
+            Ok(user) => user,
+            Err(crate::error::Error::UserDoesNotExist) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if user.email_verified
+            || user.old_email.is_some()
+            || has_verification_token(conn, uid).await?
+        {
+            return Ok(());
+        }
+        diesel::delete(u::users.find(uid)).execute(conn).await?;
+        Ok(())
+    })
+    .await
 }
 
 // Remove devices that dont have allowed users
 pub async fn clean_devices(conn: &mut AsyncPgConnection) {
-    // Get all devices in database
-    let devices: Vec<Charger> = {
-        use db_connector::schema::chargers::dsl as devices;
+    use db_connector::schema::allowed_users::dsl as allowed_users;
+    use db_connector::schema::chargers::dsl as devices;
 
-        match devices::chargers
-            .select(Charger::as_select())
-            .load(conn)
-            .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                log::error!("Failed to get devices for cleanup: {err}");
-                return;
-            }
+    let orphans: Vec<uuid::Uuid> = match devices::chargers
+        .filter(diesel::dsl::not(diesel::dsl::exists(
+            allowed_users::allowed_users.filter(allowed_users::charger_id.eq(devices::id)),
+        )))
+        .select(devices::id)
+        .load(conn)
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            log::error!("Failed to get devices for cleanup: {err}");
+            return;
         }
     };
 
-    // Get allowed users for each device and remove those without entries
-    for device in devices.into_iter() {
-        match AllowedUser::belonging_to(&device)
-            .select(AllowedUser::as_select())
-            .load(conn)
-            .await
-        {
-            Ok(users) => {
-                if users.is_empty() {
-                    use db_connector::schema::chargers::dsl as devices;
-
-                    let _ = diesel::delete(devices::chargers.find(&device.id))
-                        .execute(conn)
-                        .await
-                        .or_else(|e| {
-                            log::error!("Failed to remove unreferenced device: {e}");
-                            Ok::<usize, diesel::result::Error>(0)
-                        });
+    // Grants are only added while the charger is locked or together with a
+    // new charger, so the recheck under the lock is final.
+    for device in orphans {
+        let result = conn
+            .transaction::<_, crate::error::Error, _>(async |conn| {
+                match utils::lock_charger(conn, device).await {
+                    Ok(_) => {}
+                    Err(crate::error::Error::ChargerDoesNotExist) => return Ok(()),
+                    Err(err) => return Err(err),
                 }
-            }
-            Err(err) => {
-                log::error!("Failed to get allowed user for device cleanup: {err}");
-            }
-        };
+                let users: i64 = allowed_users::allowed_users
+                    .filter(allowed_users::charger_id.eq(device))
+                    .count()
+                    .get_result(conn)
+                    .await?;
+                if users == 0 {
+                    utils::delete_charger_records(conn, device).await?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(err) = result {
+            log::error!("Failed to remove unreferenced device: {err}");
+        }
     }
 }
 
@@ -286,9 +329,13 @@ pub(crate) mod tests {
     use chrono::Utc;
     use db_connector::Pool as DbPool;
     use db_connector::{
-        models::{recovery_tokens::RecoveryToken, refresh_tokens::RefreshToken, users::User},
+        models::{
+            allowed_users::AllowedUser, chargers::Charger, recovery_tokens::RecoveryToken,
+            refresh_tokens::RefreshToken, users::User, verification::Verification,
+        },
         test_connection_pool,
     };
+    use diesel::SelectableHelper;
     use diesel_async::{pooled_connection::deadpool::Object, SimpleAsyncConnection};
     use ipnetwork::Ipv4Network;
     use lru::LruCache;
@@ -448,7 +495,7 @@ pub(crate) mod tests {
         cfg.app_data(cache);
     }
 
-    async fn cleanup_test_connection(tables: &[&str]) -> AsyncPgConnection {
+    pub(crate) async fn cleanup_test_connection(tables: &[&str]) -> AsyncPgConnection {
         let pool = test_connection_pool();
         let mut conn = Object::take(pool.get().await.expect("Failed to get db connection"));
         // Cleanup scans whole tables. PostgreSQL resolves these unqualified table

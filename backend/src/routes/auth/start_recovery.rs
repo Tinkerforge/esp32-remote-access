@@ -1,7 +1,8 @@
 use actix_web::{get, web, HttpRequest, HttpResponse, Responder};
 use askama::Template;
-use db_connector::models::recovery_tokens::RecoveryToken;
-use diesel_async::RunQueryDsl as _;
+use db_connector::models::{recovery_tokens::RecoveryToken, users::User};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::Deserialize;
 use utoipa::IntoParams;
 use uuid::Uuid;
@@ -10,7 +11,6 @@ use crate::{
     branding,
     error::Error,
     rate_limit::LoginRateLimiter,
-    routes::user::{get_user, get_user_id},
     utils::{self, get_connection},
     AppState,
 };
@@ -106,39 +106,46 @@ pub async fn start_recovery(
 ) -> actix_web::Result<impl Responder> {
     rate_limiter.check(query.email.to_lowercase(), &req)?;
 
-    let user_id = match get_user_id(
-        &state,
-        crate::routes::auth::login::FindBy::Email(query.email.to_lowercase()),
-    )
-    .await
-    {
-        Ok(user_id) => user_id,
-        Err(_) => return Ok(HttpResponse::Ok()),
-    };
-
-    #[allow(unused)]
-    let user = get_user(&state, user_id).await?;
-
+    let mail = query.email.to_lowercase();
     let token_id = Uuid::new_v4();
-    let token = RecoveryToken {
-        id: token_id,
-        user_id,
-        created: chrono::Utc::now().timestamp(),
+
+    // The token is issued under the same lock that email changes take, so it
+    // always belongs to the address it is sent to.
+    let mut conn = get_connection(&state).await?;
+    let user = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::recovery_tokens::dsl::*;
+            use db_connector::schema::users::dsl as users;
+
+            let Some(user) = users::users
+                .filter(users::email.eq(&mail))
+                .select(User::as_select())
+                .for_update()
+                .first::<User>(conn)
+                .await
+                .optional()?
+            else {
+                return Ok(None);
+            };
+
+            let token = RecoveryToken {
+                id: token_id,
+                user_id: user.id,
+                created: chrono::Utc::now().timestamp(),
+            };
+            diesel::insert_into(recovery_tokens)
+                .values(token)
+                .execute(conn)
+                .await?;
+            Ok(Some(user))
+        })
+        .await?;
+    drop(conn);
+    #[allow(unused)]
+    let Some(user) = user
+    else {
+        return Ok(HttpResponse::Ok());
     };
-
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::recovery_tokens::dsl::*;
-
-        match diesel::insert_into(recovery_tokens)
-            .values(token)
-            .execute(&mut conn)
-            .await
-        {
-            Ok(_) => {}
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    }
 
     #[cfg(not(test))]
     drop(tokio::task::spawn_blocking(move || {

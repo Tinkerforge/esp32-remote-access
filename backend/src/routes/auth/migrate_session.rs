@@ -17,15 +17,14 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use actix_web::{post, web, HttpRequest, HttpResponse};
+use actix_web::{post, HttpRequest, HttpResponse};
 
 use crate::{
     models::session_scope::{response_with_cookies, SessionScope},
     routes::auth::{
-        jwt_refresh::{clear_session, validate_token},
-        login::{create_session_cookies, AccountSessionResponse},
+        jwt_refresh::{clear_session, rotate_session},
+        login::AccountSessionResponse,
     },
-    AppState,
 };
 
 /// Exchange a site-wide session for a session scoped to `/accounts/{id}`.
@@ -41,16 +40,12 @@ use crate::{
     )
 )]
 #[post("/migrate_session")]
-pub async fn migrate_session(
-    req: HttpRequest,
-    state: web::Data<AppState>,
-) -> actix_web::Result<HttpResponse> {
-    let user = match validate_token(&req, SessionScope::Legacy).await {
-        Ok(user) => user,
-        Err(err) => return clear_session(err, SessionScope::Legacy),
-    };
-
-    let cookies = create_session_cookies(&state, user.id, SessionScope::Account(user.id)).await?;
+pub async fn migrate_session(req: HttpRequest) -> actix_web::Result<HttpResponse> {
+    let (user_id, cookies) =
+        match rotate_session(&req, SessionScope::Legacy, SessionScope::Account).await {
+            Ok(v) => v,
+            Err(err) => return clear_session(err, SessionScope::Legacy),
+        };
 
     Ok(response_with_cookies(
         cookies
@@ -58,7 +53,7 @@ pub async fn migrate_session(
             .chain(SessionScope::Legacy.removal_cookies()),
     )
     .json(AccountSessionResponse {
-        id: user.id.to_string(),
+        id: user_id.to_string(),
     }))
 }
 

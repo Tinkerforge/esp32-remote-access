@@ -2,7 +2,7 @@ use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use askama::Template;
 use chrono::Days;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -102,50 +102,53 @@ pub async fn resend_verification(
 
     let user_email = data.email.to_lowercase();
 
-    // Load user
-    let db_user: User = {
-        let mut conn = get_connection(&state).await?;
-        match u_dsl::users
-            .filter(u_dsl::email.eq(&user_email))
-            .select(User::as_select())
-            .get_result(&mut conn)
-            .await
-        {
-            Ok(u) => u,
-            Err(diesel::result::Error::NotFound) => return Err(Error::UserDoesNotExist.into()),
-            Err(_) => return Err(Error::InternalError.into()),
-        }
-    };
+    let exp = chrono::Utc::now()
+        .checked_add_days(Days::new(VERIFICATION_EXPIRATION_DAYS))
+        .ok_or(Error::InternalError)?;
 
-    if db_user.email_verified {
-        // silently return success
+    // Lock the user so concurrent resends, verification and cleanup see exactly
+    // one current token.
+    let mut conn = get_connection(&state).await?;
+    let resent = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::verification::dsl::*;
+
+            let db_user: User = u_dsl::users
+                .filter(u_dsl::email.eq(&user_email))
+                .select(User::as_select())
+                .for_update()
+                .get_result(conn)
+                .await
+                .map_err(|err| match err {
+                    diesel::result::Error::NotFound => Error::UserDoesNotExist,
+                    err => err.into(),
+                })?;
+            if db_user.email_verified {
+                return Ok(None);
+            }
+
+            let verify = Verification {
+                id: uuid::Uuid::new_v4(),
+                user: db_user.id,
+                expiration: exp.naive_utc(),
+            };
+            diesel::delete(verification.filter(user.eq(db_user.id)))
+                .execute(conn)
+                .await?;
+            diesel::insert_into(verification)
+                .values(&verify)
+                .execute(conn)
+                .await?;
+            Ok(Some((db_user, verify)))
+        })
+        .await?;
+    drop(conn);
+
+    // silently return success for verified accounts
+    #[allow(unused)]
+    let Some((db_user, verify)) = resent
+    else {
         return Ok(HttpResponse::Ok());
-    }
-
-    let user_id = db_user.id;
-    let verify: Verification = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::verification::dsl::*;
-        // remove old tokens
-        let _ = diesel::delete(verification.filter(user.eq(user_id)))
-            .execute(&mut conn)
-            .await;
-
-        let exp = chrono::Utc::now()
-            .checked_add_days(Days::new(VERIFICATION_EXPIRATION_DAYS))
-            .ok_or(Error::InternalError)?;
-
-        let verify = Verification {
-            id: uuid::Uuid::new_v4(),
-            user: user_id,
-            expiration: exp.naive_utc(),
-        };
-        diesel::insert_into(verification)
-            .values(&verify)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-        verify
     };
 
     #[cfg(not(test))]
@@ -173,6 +176,7 @@ mod tests {
     use crate::routes::auth::verify::tests::fast_verify;
     use crate::tests::configure;
     use actix_web::{test, App};
+    use diesel_async::SimpleAsyncConnection;
 
     #[actix_web::test]
     async fn test_resend_after_verification_expired() {
@@ -196,10 +200,27 @@ mod tests {
             .await
             .unwrap();
 
-        crate::clean_verification_tokens(&mut conn).await;
+        // Cleanup runs on temporary copies so it cannot affect parallel tests.
+        let mut cleanup_conn =
+            crate::tests::cleanup_test_connection(&["users", "verification"]).await;
+        cleanup_conn
+            .batch_execute(&format!(
+                "INSERT INTO pg_temp.users SELECT * FROM public.users WHERE id = '{uid}';
+                 INSERT INTO pg_temp.verification SELECT * FROM public.verification WHERE id = '{}';",
+                expired.id
+            ))
+            .await
+            .unwrap();
+        crate::clean_verification_tokens(&mut cleanup_conn).await;
         assert!(verification
             .find(expired.id)
-            .first::<Verification>(&mut conn)
+            .first::<Verification>(&mut cleanup_conn)
+            .await
+            .is_ok());
+        assert!(db_connector::schema::users::table
+            .find(uid)
+            .select(User::as_select())
+            .first(&mut cleanup_conn)
             .await
             .is_ok());
 

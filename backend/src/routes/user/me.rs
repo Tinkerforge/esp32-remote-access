@@ -18,13 +18,13 @@
  */
 
 use actix_web::{get, web, HttpResponse, Responder};
-use db_connector::models::{allowed_users::AllowedUser, chargers::Charger};
+use db_connector::models::{chargers::Charger, users::User};
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl as _;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{error::Error, routes::user::get_user, utils::get_connection, AppState};
+use crate::{error::Error, utils::get_connection, AppState};
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UserInfo {
@@ -50,33 +50,36 @@ async fn me(
     state: web::Data<AppState>,
     id: crate::models::uuid::Uuid,
 ) -> Result<impl Responder, actix_web::Error> {
-    let user = get_user(&state, id.clone().into()).await?;
+    use db_connector::schema::allowed_users::dsl as au;
+    use db_connector::schema::chargers::dsl as c;
+    use db_connector::schema::users::dsl as u;
 
     let id: uuid::Uuid = id.into();
-    let allowed_users: Vec<AllowedUser> = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::allowed_users::dsl as au;
-
-        au::allowed_users
-            .filter(au::user_id.eq(id))
-            .select(AllowedUser::as_select())
-            .load::<AllowedUser>(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?
-    };
-
-    let ids: Vec<uuid::Uuid> = allowed_users.iter().map(|au| au.charger_id).collect();
-    let devices: Vec<Charger> = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::chargers::dsl as c;
-
-        c::chargers
-            .filter(c::id.eq_any(ids))
-            .select(Charger::as_select())
-            .load::<Charger>(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?
-    };
+    let mut conn = get_connection(&state).await?;
+    let (user, devices) = conn
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(async |conn| {
+            let user: User = u::users
+                .find(id)
+                .select(User::as_select())
+                .get_result(conn)
+                .await
+                .map_err(|err| match err {
+                    diesel::result::Error::NotFound => Error::UserDoesNotExist,
+                    err => err.into(),
+                })?;
+            let devices: Vec<Charger> = au::allowed_users
+                .inner_join(c::chargers)
+                .filter(au::user_id.eq(id))
+                .select(Charger::as_select())
+                .load(conn)
+                .await?;
+            Ok::<_, Error>((user, devices))
+        })
+        .await?;
+    drop(conn);
 
     let mut has_old_charger = false;
     for device in devices.into_iter() {

@@ -22,7 +22,7 @@ use argon2::password_hash::phc::PasswordHash;
 use base64::prelude::*;
 use db_connector::models::{allowed_users::AllowedUser, chargers::Charger, wg_keys::WgKey};
 use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _};
 use ipnetwork::IpNetwork;
 use rand::rngs::SysRng;
 use rand::{distr::Alphanumeric, RngExt};
@@ -34,11 +34,11 @@ use validator::{Validate, ValidationError};
 use crate::{
     error::Error,
     routes::auth::register::hash_key,
-    utils::{get_connection, notify_state_change},
+    utils::{consume_auth_token, get_connection, lock_charger, lock_user, notify_state_change},
     AppState, BridgeState,
 };
 
-use super::get_charger_uuid;
+use super::{get_charger_uuid, has_access};
 
 // z-base-32 alphabet from ZRTP (RFC 6189). Case-insensitive: z-base-32 has no
 // characters that are unique to either case, so we always lowercase before
@@ -235,53 +235,80 @@ pub async fn add(
     device_schema: actix_web_validator::Json<AddChargerSchema>,
     user_id: crate::models::uuid::Uuid,
 ) -> Result<impl Responder, actix_web::Error> {
-    let resp = register_charger(state, bridge_state, device_schema.0, user_id.into()).await?;
+    let resp = register_charger(state, bridge_state, device_schema.0, user_id.into(), None).await?;
 
     Ok(HttpResponse::Ok().json(resp))
 }
 
+/// Add a charger for `user_id` or re-register it if the user already has it.
+/// With `auth_token`, the token is consumed in the same transaction.
 pub async fn register_charger(
     state: web::Data<AppState>,
     bridge_state: web::Data<BridgeState<'_>>,
     device_schema: AddChargerSchema,
     user_id: uuid::Uuid,
+    auth_token: Option<&str>,
 ) -> actix_web::Result<AddChargerResponseSchema> {
     // unwrapping here is safe since it got checked in the validator.
     let device_uid = decode_charger_uid(&device_schema.charger.uid).unwrap();
-    let device_id;
 
-    let (pub_key, password) =
-        // Updating a charger here is safe since we already had this combination of user and charger
-        // and the user_id is not fakable except someone stole our signing key for jwt.
-        if let Some(cid) = get_charger_uuid(&state, device_uid, user_id).await? {
-            device_id = cid;
-            update_charger(
-                device_schema.charger.clone(),
-                device_id,
-                device_uid,
-                user_id,
-                &state,
-            )
-            .await?
-        } else {
-            device_id = uuid::Uuid::new_v4();
-            add_charger(
-                device_schema.clone(),
-                device_id,
-                device_uid,
-                user_id,
-                &state,
-            )
-            .await?
-        };
+    // `generate_password` does CPU-bound argon2 work and awaits the hasher
+    // channel, so we must not hold a connection across that wait.
+    let (password, hash) = generate_password(&state.hasher).await?;
+    let (management_private, management_pub) = generate_management_keys()?;
 
-    for keys in device_schema.keys.iter() {
-        add_wg_key(device_id, user_id, keys.to_owned(), &state).await?;
-    }
+    let mut conn = get_connection(&state).await?;
+    let device_id = conn
+        .transaction::<_, Error, _>(async |conn| {
+            lock_user(conn, user_id).await?;
+            if let Some(token) = auth_token {
+                consume_auth_token(conn, token, user_id).await?;
+            }
 
-    let user_id: uuid::Uuid = user_id;
+            // Updating a charger here is safe since we already had this combination of user and charger
+            // and the user_id is not fakable except someone stole our signing key for jwt.
+            let existing = match get_charger_uuid(conn, device_uid, user_id).await? {
+                Some(cid) => match lock_charger(conn, cid).await {
+                    Ok(_) if has_access(conn, user_id, cid).await? => Some(cid),
+                    Ok(_) | Err(Error::ChargerDoesNotExist) => None,
+                    Err(err) => return Err(err),
+                },
+                None => None,
+            };
+
+            let device_id = existing.unwrap_or_else(uuid::Uuid::new_v4);
+            let device = &device_schema.charger;
+            let charger = Charger {
+                id: device_id,
+                uid: device_uid,
+                password: hash,
+                name: None,
+                charger_pub: device.charger_pub.clone(),
+                management_private,
+                wg_charger_ip: device.wg_charger_ip,
+                wg_server_ip: device.wg_server_ip,
+                psk: device.psk.clone(),
+                webinterface_port: 0,
+                firmware_version: String::new(),
+                last_state_change: existing.map(|_| chrono::Utc::now().naive_utc()),
+                device_type: None,
+                mtu: None,
+                last_charge_log_upload_hash: Vec::new(),
+            };
+
+            if existing.is_some() {
+                update_charger(conn, &charger, user_id).await?;
+            } else {
+                add_charger(conn, &charger, &device_schema, user_id).await?;
+            }
+            add_wg_keys(conn, device_id, user_id, &device_schema.keys).await?;
+            Ok(device_id)
+        })
+        .await?;
+    drop(conn);
+
     let resp = AddChargerResponseSchema {
-        management_pub: pub_key,
+        management_pub,
         charger_uuid: device_id.to_string(),
         charger_password: password,
         user_id: user_id.to_string(),
@@ -308,86 +335,45 @@ pub async fn password_matches(
     Ok(result.is_ok())
 }
 
+/// Returns the base64 encoded private and public management key.
+fn generate_management_keys() -> Result<(String, String), Error> {
+    let mut private_key = [0u8; 32];
+    if let Err(error) = SysRng.try_fill_bytes(&mut private_key) {
+        log::error!("Failed to generate new private key: {error}");
+        return Err(Error::InternalError);
+    }
+
+    let private_key = boringtun::x25519::StaticSecret::from(private_key);
+    let pub_key = boringtun::x25519::PublicKey::from(&private_key);
+    Ok((
+        BASE64_STANDARD.encode(private_key.as_bytes()),
+        BASE64_STANDARD.encode(pub_key.as_bytes()),
+    ))
+}
+
 async fn update_charger(
-    device: ChargerSchema,
-    device_id: uuid::Uuid,
-    device_uid: i32,
+    conn: &mut AsyncPgConnection,
+    charger: &Charger,
     user_id: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<(String, String)> {
-    {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::wg_keys::dsl as wg_keys;
+) -> Result<(), Error> {
+    use db_connector::schema::allowed_users::dsl as allowed_users;
+    use db_connector::schema::wg_keys::dsl as wg_keys;
 
-        if let Err(_err) = diesel::delete(wg_keys::wg_keys)
-            .filter(wg_keys::charger_id.eq(device_id))
-            .execute(&mut conn)
-            .await
-        {
-            return Err(Error::InternalError.into());
-        }
-    }
+    diesel::delete(wg_keys::wg_keys.filter(wg_keys::charger_id.eq(charger.id)))
+        .execute(conn)
+        .await?;
 
-    // `generate_password` does CPU-bound argon2 work and awaits the hasher
-    // channel; we must not hold a connection across that wait.
-    let (password, hash) = generate_password(&state.hasher).await?;
+    diesel::update(
+        allowed_users::allowed_users
+            .filter(allowed_users::charger_id.eq(charger.id))
+            .filter(allowed_users::user_id.eq(user_id)),
+    )
+    .set(allowed_users::valid.eq(true))
+    .execute(conn)
+    .await?;
 
-    {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::allowed_users::dsl as allowed_users;
-
-        if let Err(_err) = diesel::update(
-            allowed_users::allowed_users
-                .filter(allowed_users::charger_id.eq(device_id))
-                .filter(allowed_users::user_id.eq(user_id)),
-        )
-        .set(allowed_users::valid.eq(true))
-        .execute(&mut conn)
-        .await
-        {
-            return Err(Error::InternalError.into());
-        }
-    }
-
-    let pub_key = {
-        let mut private_key = [0u8; 32];
-        if let Err(error) = SysRng.try_fill_bytes(&mut private_key) {
-            log::error!("Failed to generate new private key: {error}");
-            return Err(Error::InternalError.into());
-        }
-
-        let private_key = boringtun::x25519::StaticSecret::from(private_key);
-        let pub_key = boringtun::x25519::PublicKey::from(&private_key);
-        let private_key = BASE64_STANDARD.encode(private_key.as_bytes());
-        let pub_key = BASE64_STANDARD.encode(pub_key.as_bytes());
-
-        let device = Charger {
-            id: device_id,
-            uid: device_uid,
-            password: hash,
-            name: None,
-            charger_pub: device.charger_pub,
-            management_private: private_key,
-            wg_charger_ip: device.wg_charger_ip,
-            wg_server_ip: device.wg_server_ip,
-            psk: device.psk,
-            webinterface_port: 0,
-            firmware_version: String::new(),
-            last_state_change: Some(chrono::Utc::now().naive_utc()),
-            device_type: None,
-            mtu: None,
-            last_charge_log_upload_hash: Vec::new(),
-        };
-        let mut conn = get_connection(state).await?;
-        diesel::update(&device)
-            .set(&device)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-        pub_key
-    };
-
-    Ok((pub_key, password))
+    diesel::update(charger).set(charger).execute(conn).await?;
+    Ok(())
 }
 
 async fn generate_password(
@@ -407,109 +393,64 @@ async fn generate_password(
     Ok((password, hash))
 }
 
-pub async fn add_charger(
-    schema: AddChargerSchema,
-    device_id: uuid::Uuid,
-    device_uid: i32,
+async fn add_charger(
+    conn: &mut AsyncPgConnection,
+    charger: &Charger,
+    schema: &AddChargerSchema,
     uid: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> Result<(String, String), actix_web::Error> {
+) -> Result<(), Error> {
     use db_connector::schema::allowed_users::dsl as allowed_users;
     use db_connector::schema::chargers::dsl as chargers;
 
-    // Generate the password before grabbing a connection — `generate_password`
-    // does argon2 hashing and awaits the hasher channel; we don't want to
-    // hold a pool slot while that happens.
-    let (password, hash) = generate_password(&state.hasher).await?;
-
-    let ret: (String, String) = {
-        let mut private_key = [0u8; 32];
-        if let Err(error) = SysRng.try_fill_bytes(&mut private_key) {
-            log::error!("Failed to generate new private key: {error}");
-            return Err(Error::InternalError.into());
-        }
-
-        let private_key = boringtun::x25519::StaticSecret::from(private_key);
-        let pub_key = boringtun::x25519::PublicKey::from(&private_key);
-        let private_key = BASE64_STANDARD.encode(private_key.as_bytes());
-        let pub_key = BASE64_STANDARD.encode(pub_key.as_bytes());
-        let device = &schema.charger;
-
-        let new_device = Charger {
-            id: device_id,
-            uid: device_uid,
-            password: hash,
-            name: None,
-            charger_pub: device.charger_pub.clone(),
-            management_private: private_key,
-            wg_charger_ip: device.wg_charger_ip,
-            wg_server_ip: device.wg_server_ip,
-            psk: device.psk.clone(),
-            webinterface_port: 0,
-            firmware_version: String::new(),
-            last_state_change: None,
-            device_type: None,
-            mtu: None,
-            last_charge_log_upload_hash: Vec::new(),
-        };
-
-        let user = AllowedUser {
-            id: uuid::Uuid::new_v4(),
-            user_id: uid,
-            charger_id: new_device.id,
-            charger_uid: new_device.uid,
-            valid: true,
-            note: Some(schema.note),
-            name: Some(schema.name),
-            added_at: Some(chrono::Utc::now().naive_utc()),
-        };
-
-        let mut conn = get_connection(state).await?;
-        diesel::insert_into(chargers::chargers)
-            .values(&new_device)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-
-        diesel::insert_into(allowed_users::allowed_users)
-            .values(user)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-
-        (pub_key, password)
-    };
-
-    Ok(ret)
-}
-
-async fn add_wg_key(
-    cid: uuid::Uuid,
-    uid: uuid::Uuid,
-    keys: Keys,
-    state: &web::Data<AppState>,
-) -> Result<(), actix_web::Error> {
-    use db_connector::schema::wg_keys::dsl::*;
-
-    let keys = WgKey {
+    let user = AllowedUser {
         id: uuid::Uuid::new_v4(),
         user_id: uid,
-        charger_id: cid,
-        charger_pub: keys.charger_public,
-        web_private: keys.web_private,
-        psk: keys.psk,
-        web_address: keys.web_address,
-        charger_address: keys.charger_address,
-        connection_no: keys.connection_no as i32,
+        charger_id: charger.id,
+        charger_uid: charger.uid,
+        valid: true,
+        note: Some(schema.note.clone()),
+        name: Some(schema.name.clone()),
+        added_at: Some(chrono::Utc::now().naive_utc()),
     };
 
-    let mut conn = get_connection(state).await?;
+    diesel::insert_into(chargers::chargers)
+        .values(charger)
+        .execute(conn)
+        .await?;
+    diesel::insert_into(allowed_users::allowed_users)
+        .values(user)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn add_wg_keys(
+    conn: &mut AsyncPgConnection,
+    cid: uuid::Uuid,
+    uid: uuid::Uuid,
+    keys: &[Keys],
+) -> Result<(), Error> {
+    use db_connector::schema::wg_keys::dsl::*;
+
+    let keys: Vec<WgKey> = keys
+        .iter()
+        .map(|key| WgKey {
+            id: uuid::Uuid::new_v4(),
+            user_id: uid,
+            charger_id: cid,
+            charger_pub: key.charger_public.clone(),
+            web_private: key.web_private.clone(),
+            psk: key.psk.clone(),
+            web_address: key.web_address,
+            charger_address: key.charger_address,
+            connection_no: key.connection_no as i32,
+        })
+        .collect();
+
     diesel::insert_into(wg_keys)
         .values(&keys)
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -664,6 +605,54 @@ pub(crate) mod tests {
         let body: AddChargerResponseSchema = test::read_body_json(resp).await;
         let user_uuid = get_test_uuid(&mail).await.unwrap().to_string();
         assert_eq!(body.user_id, user_uuid);
+    }
+
+    #[actix_web::test]
+    async fn concurrent_registration_creates_one_charger() {
+        use db_connector::schema::wg_keys::dsl as wg_keys;
+
+        let (_user, mail) = TestUser::random().await;
+        let user_id = get_test_uuid(&mail).await.unwrap();
+        let state = crate::tests::create_test_state(None);
+        let bridge_state = crate::tests::create_test_bridge_state(None);
+        let charger_uid = crate::routes::user::tests::random_positive_charger_id();
+
+        let results = futures_util::future::join_all((0..4).map(|_| {
+            let keys = generate_random_keys();
+            let schema = AddChargerSchema {
+                charger: ChargerSchema {
+                    uid: encode_charger_uid(charger_uid),
+                    charger_pub: keys[0].charger_public.clone(),
+                    wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
+                    wg_server_ip: "0.0.0.0/0".parse().unwrap(),
+                    psk: String::new(),
+                },
+                keys,
+                name: String::new(),
+                note: String::new(),
+            };
+            register_charger(state.clone(), bridge_state.clone(), schema, user_id, None)
+        }))
+        .await;
+        let ids: std::collections::HashSet<String> = results
+            .into_iter()
+            .map(|result| result.unwrap().charger_uuid)
+            .collect();
+        assert_eq!(ids.len(), 1);
+        let cid = ids.into_iter().next().unwrap();
+
+        let pool = test_connection_pool();
+        let mut conn = pool.get().await.unwrap();
+        let key_count: i64 = wg_keys::wg_keys
+            .filter(wg_keys::charger_id.eq(uuid::Uuid::from_str(&cid).unwrap()))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        let _ = remove_test_keys(&mail).await;
+        remove_allowed_test_users(&cid).await;
+        remove_test_device(&cid).await;
+        assert_eq!(key_count, 5);
     }
 
     #[actix_web::test]

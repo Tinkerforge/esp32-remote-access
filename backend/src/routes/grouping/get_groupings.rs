@@ -17,6 +17,8 @@
  * Boston, MA 02111-1307, USA.
  */
 
+use std::collections::HashMap;
+
 use actix_web::{get, web, HttpResponse, Responder};
 use db_connector::models::{
     device_grouping_members::DeviceGroupingMember, device_groupings::DeviceGrouping,
@@ -62,42 +64,45 @@ pub async fn get_groupings(
 
     let user_uuid: uuid::Uuid = user_id.into();
 
-    // Get all groupings for the user
-    let user_groupings: Vec<DeviceGrouping> = {
-        let mut conn = get_connection(&state).await?;
-        groupings::device_groupings
-            .filter(groupings::user_id.eq(user_uuid))
-            .select(DeviceGrouping::as_select())
-            .load(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?
-    };
-
-    // For each grouping, get its members on a fresh connection. The
-    // loop runs `N+1` queries, and serializing them on a single handle
-    // would hold a pool slot through every iteration.
-    let mut result = Vec::new();
-    for grouping in user_groupings {
-        let grouping_members: Vec<DeviceGroupingMember> = {
-            let mut conn = get_connection(&state).await?;
-            members::device_grouping_members
-                .filter(members::grouping_id.eq(grouping.id))
+    // Read groupings and members from one snapshot.
+    let mut conn = get_connection(&state).await?;
+    let (user_groupings, grouping_members) = conn
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(async |conn| {
+            let user_groupings: Vec<DeviceGrouping> = groupings::device_groupings
+                .filter(groupings::user_id.eq(user_uuid))
+                .select(DeviceGrouping::as_select())
+                .load(conn)
+                .await?;
+            let grouping_members: Vec<DeviceGroupingMember> = members::device_grouping_members
+                .filter(members::grouping_id.eq_any(user_groupings.iter().map(|g| g.id)))
                 .select(DeviceGroupingMember::as_select())
-                .load(&mut conn)
-                .await
-                .map_err(|_| Error::InternalError)?
-        };
+                .load(conn)
+                .await?;
+            Ok::<_, Error>((user_groupings, grouping_members))
+        })
+        .await?;
+    drop(conn);
 
-        result.push(GroupingInfo {
-            id: grouping.id.to_string(),
-            name: grouping.name,
-            device_ids: grouping_members
-                .iter()
-                .map(|m| m.charger_id.to_string())
-                .collect(),
-            is_default: grouping.is_default,
-        });
+    let mut device_ids: HashMap<uuid::Uuid, Vec<String>> = HashMap::new();
+    for member in grouping_members {
+        device_ids
+            .entry(member.grouping_id)
+            .or_default()
+            .push(member.charger_id.to_string());
     }
+
+    let result: Vec<GroupingInfo> = user_groupings
+        .into_iter()
+        .map(|grouping| GroupingInfo {
+            id: grouping.id.to_string(),
+            device_ids: device_ids.remove(&grouping.id).unwrap_or_default(),
+            name: grouping.name,
+            is_default: grouping.is_default,
+        })
+        .collect();
 
     Ok(HttpResponse::Ok().json(GetGroupingsResponse { groupings: result }))
 }

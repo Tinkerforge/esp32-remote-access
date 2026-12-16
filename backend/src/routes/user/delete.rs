@@ -1,7 +1,6 @@
 use actix_web::{delete, web, HttpResponse, Responder};
-use db_connector::models::{allowed_users::AllowedUser, chargers::Charger};
-use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel::{ExpressionMethods, QueryDsl};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -11,12 +10,12 @@ use crate::{
         auth::login::{validate_password, FindBy},
         charger::{
             get_devices::StateUpdateMessage,
-            remove::{delete_charger, remove_charger_from_state},
+            has_access,
+            remove::{is_last_user, remove_charger_from_state},
         },
-        user::logout::delete_all_refresh_tokens,
     },
     udp_server::management::prompt_charger_to_remove_user,
-    utils::get_connection,
+    utils::{delete_charger_records, get_connection, lock_charger, lock_user, revoke_access},
     AppState, BridgeState,
 };
 
@@ -24,46 +23,6 @@ use crate::{
 pub struct DeleteUserSchema {
     #[schema(value_type = Vec<u32>)]
     pub login_key: Vec<u8>,
-}
-
-async fn get_all_chargers_for_user(
-    user_id: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<Vec<Charger>> {
-    let allowed_users: Vec<AllowedUser> = {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::allowed_users::dsl as allowed_users;
-
-        match allowed_users::allowed_users
-            .filter(allowed_users::user_id.eq(user_id))
-            .select(AllowedUser::as_select())
-            .load::<AllowedUser>(&mut conn)
-            .await
-        {
-            Ok(v) => v,
-            Err(NotFound) => Vec::new(),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    let device_ids: Vec<uuid::Uuid> = allowed_users.into_iter().map(|u| u.charger_id).collect();
-    let devices: Vec<Charger> = {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::chargers::dsl::*;
-
-        match chargers
-            .filter(id.eq_any(device_ids))
-            .select(Charger::as_select())
-            .load::<Charger>(&mut conn)
-            .await
-        {
-            Ok(v) => v,
-            Err(NotFound) => Vec::new(),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    Ok(devices)
 }
 
 #[utoipa::path(
@@ -87,71 +46,63 @@ pub async fn delete_user(
 ) -> actix_web::Result<impl Responder> {
     let uid = user_id.into();
 
-    let _ = validate_password(&payload.login_key, FindBy::Uuid(uid), &state).await?;
+    let user = validate_password(&payload.login_key, FindBy::Uuid(uid), &state).await?;
 
-    let devices = get_all_chargers_for_user(uid, &state).await?;
-    let device_ids: Vec<uuid::Uuid> = devices.iter().map(|c| c.id).collect();
-    for cid in device_ids.into_iter() {
-        // Remove user from allowed_users for this charger
-        {
-            let mut conn = get_connection(&state).await?;
-            use db_connector::schema::allowed_users::dsl::*;
-            diesel::delete(
-                allowed_users
-                    .filter(user_id.eq(uid))
-                    .filter(charger_id.eq(cid)),
-            )
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-        }
-        // Remove user's keys for this charger
-        {
-            let mut conn = get_connection(&state).await?;
-            use db_connector::schema::wg_keys::dsl::*;
-            diesel::delete(wg_keys.filter(user_id.eq(uid)).filter(charger_id.eq(cid)))
-                .execute(&mut conn)
-                .await
-                .map_err(|_| Error::InternalError)?;
-        }
+    let mut conn = get_connection(&state).await?;
+    let (device_ids, deleted_devices) = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::allowed_users::dsl as allowed_users;
+            use db_connector::schema::users::dsl as users;
 
+            let current = lock_user(conn, uid).await?;
+            if current.login_key != user.login_key {
+                return Err(Error::WrongCredentials);
+            }
+
+            // New grants need the user lock, but revocations only lock the
+            // charger. Each grant is therefore rechecked under the charger lock.
+            let candidates: Vec<uuid::Uuid> = allowed_users::allowed_users
+                .filter(allowed_users::user_id.eq(uid))
+                .select(allowed_users::charger_id)
+                .order(allowed_users::charger_id)
+                .load(conn)
+                .await?;
+            let mut device_ids = Vec::new();
+            let mut deleted_devices = Vec::new();
+            for cid in candidates {
+                match lock_charger(conn, cid).await {
+                    Ok(_) => {}
+                    Err(Error::ChargerDoesNotExist) => continue,
+                    Err(err) => return Err(err),
+                }
+                if !has_access(conn, uid, cid).await? {
+                    continue;
+                }
+                if is_last_user(conn, cid).await? {
+                    delete_charger_records(conn, cid).await?;
+                    deleted_devices.push(cid);
+                } else {
+                    revoke_access(conn, cid, &[uid]).await?;
+                }
+                device_ids.push(cid);
+            }
+
+            // Tokens and groupings are removed by cascading deletes.
+            diesel::delete(users::users.find(uid)).execute(conn).await?;
+            Ok((device_ids, deleted_devices))
+        })
+        .await?;
+    drop(conn);
+
+    for cid in device_ids {
         prompt_charger_to_remove_user(&bridge_state, cid, uid).await;
-
-        // Check if any allowed users remain for this charger
-        let allowed_count = {
-            let mut conn = get_connection(&state).await?;
-            use db_connector::schema::allowed_users::dsl::*;
-            allowed_users
-                .filter(charger_id.eq(cid))
-                .count()
-                .get_result::<i64>(&mut conn)
-                .await
-                .map_err(|_| Error::InternalError)?
-        };
-        if allowed_count == 0 {
-            delete_charger(cid, &state).await?;
+        if deleted_devices.contains(&cid) {
             remove_charger_from_state(cid, &bridge_state).await;
         }
         bridge_state
             .state_update_clients
-            .send(
-                uid,
-                StateUpdateMessage::DeviceRemoved {
-                    charger_id: cid.to_string(),
-                },
-            )
+            .send_device_removed(cid, [uid])
             .await;
-    }
-
-    delete_all_refresh_tokens(uid, &state).await?;
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::users::dsl::*;
-
-        diesel::delete(users.find(uid))
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
     }
 
     // Deleting the account also cascades to its groupings, including for

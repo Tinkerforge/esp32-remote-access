@@ -22,15 +22,15 @@ use db_connector::models::{
     device_grouping_members::DeviceGroupingMember, device_groupings::DeviceGrouping,
 };
 use diesel::result::Error::NotFound;
-use diesel::{QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel::{OptionalExtension, QueryDsl, SelectableHelper};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     error::Error,
-    routes::charger::user_is_allowed,
-    utils::{get_connection, parse_uuid},
+    routes::charger::has_access,
+    utils::{get_connection, lock_user, parse_uuid},
     AppState, BridgeState,
 };
 
@@ -75,56 +75,67 @@ pub async fn add_device_to_grouping(
     let device_uuid = parse_uuid(&payload.device_id)?;
     let user_uuid: uuid::Uuid = user_id.clone().into();
 
-    // Verify user owns the grouping
-    let grouping: DeviceGrouping = {
-        let mut conn = get_connection(&state).await?;
-        match groupings::device_groupings
-            .find(grouping_uuid)
-            .select(DeviceGrouping::as_select())
-            .get_result::<DeviceGrouping>(&mut conn)
-            .await
-        {
-            Ok(g) => g,
-            Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
+    let mut conn = get_connection(&state).await?;
+    let member: DeviceGroupingMember = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::chargers::dsl as chargers;
+            use db_connector::schema::device_grouping_members::dsl as members;
 
-    // Verify ownership of grouping
-    if grouping.user_id != user_uuid {
-        return Err(Error::Unauthorized.into());
-    }
+            // Account deletion locks the user before chargers and groupings,
+            // so take the user lock first to keep the same order.
+            lock_user(conn, user_uuid).await?;
 
-    // Verify user has access to the charger. `user_is_allowed` acquires its
-    // own connection, so we explicitly drop the one above before crossing
-    // this await boundary.
-    user_is_allowed(&state, user_uuid, device_uuid).await?;
+            // Share locks keep the grouping and the access to the charger in
+            // place until the member is inserted.
+            let grouping: DeviceGrouping = groupings::device_groupings
+                .find(grouping_uuid)
+                .select(DeviceGrouping::as_select())
+                .for_share()
+                .get_result::<DeviceGrouping>(conn)
+                .await
+                .map_err(|err| match err {
+                    NotFound => Error::ChargerDoesNotExist,
+                    err => err.into(),
+                })?;
 
-    // Add the device to the grouping
-    let member: DeviceGroupingMember = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::device_grouping_members::dsl as members;
+            // Verify ownership of grouping
+            if grouping.user_id != user_uuid {
+                return Err(Error::Unauthorized);
+            }
 
-        let new_member = DeviceGroupingMember {
-            id: uuid::Uuid::new_v4(),
-            grouping_id: grouping.id,
-            charger_id: device_uuid,
-            added_at: chrono::Utc::now().naive_utc(),
-        };
+            let charger_exists = chargers::chargers
+                .find(device_uuid)
+                .select(chargers::id)
+                .for_share()
+                .first::<uuid::Uuid>(conn)
+                .await
+                .optional()?
+                .is_some();
+            if !charger_exists || !has_access(conn, user_uuid, device_uuid).await? {
+                return Err(Error::Unauthorized);
+            }
 
-        match diesel::insert_into(members::device_grouping_members)
-            .values(&new_member)
-            .get_result::<DeviceGroupingMember>(&mut conn)
-            .await
-        {
-            Ok(m) => m,
-            Err(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            )) => return Err(Error::ChargerAlreadyExists.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
+            let new_member = DeviceGroupingMember {
+                id: uuid::Uuid::new_v4(),
+                grouping_id: grouping.id,
+                charger_id: device_uuid,
+                added_at: chrono::Utc::now().naive_utc(),
+            };
+
+            diesel::insert_into(members::device_grouping_members)
+                .values(&new_member)
+                .get_result::<DeviceGroupingMember>(conn)
+                .await
+                .map_err(|err| match err {
+                    diesel::result::Error::DatabaseError(
+                        diesel::result::DatabaseErrorKind::UniqueViolation,
+                        _,
+                    ) => Error::ChargerAlreadyExists,
+                    err => err.into(),
+                })
+        })
+        .await?;
+    drop(conn);
 
     super::notify_groupings_changed(user_uuid, &bridge_state).await;
 

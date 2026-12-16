@@ -29,8 +29,10 @@ pub mod update_note;
 use crate::{error::Error, middleware::jwt::JwtMiddleware, utils::get_connection, AppState};
 use actix_web::web;
 use db_connector::models::allowed_users::AllowedUser;
-use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel::{
+    result::Error::NotFound, ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper,
+};
+use diesel_async::{AsyncPgConnection, RunQueryDsl as _};
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.configure(configure_authenticated);
@@ -53,25 +55,35 @@ pub fn configure_authenticated(cfg: &mut web::ServiceConfig) {
 }
 
 pub async fn get_charger_uuid(
-    state: &web::Data<AppState>,
+    conn: &mut AsyncPgConnection,
     device_uid: i32,
     user_id: uuid::Uuid,
-) -> actix_web::Result<Option<uuid::Uuid>> {
-    let mut conn = get_connection(state).await?;
+) -> Result<Option<uuid::Uuid>, Error> {
     use db_connector::schema::allowed_users::dsl as allowed_users;
 
-    let allowed_user: AllowedUser = match allowed_users::allowed_users
+    Ok(allowed_users::allowed_users
         .filter(allowed_users::charger_uid.eq(device_uid))
         .filter(allowed_users::user_id.eq(user_id))
-        .select(AllowedUser::as_select())
-        .get_result::<AllowedUser>(&mut conn)
+        .select(allowed_users::charger_id)
+        .first::<uuid::Uuid>(conn)
         .await
-    {
-        Ok(u) => u,
-        Err(NotFound) => return Ok(None),
-        Err(_err) => return Err(Error::InternalError.into()),
-    };
-    Ok(Some(allowed_user.charger_id))
+        .optional()?)
+}
+
+pub async fn has_access(
+    conn: &mut AsyncPgConnection,
+    uid: uuid::Uuid,
+    cid: uuid::Uuid,
+) -> Result<bool, Error> {
+    use db_connector::schema::allowed_users::dsl::*;
+
+    Ok(diesel::select(diesel::dsl::exists(
+        allowed_users
+            .filter(user_id.eq(uid))
+            .filter(charger_id.eq(cid)),
+    ))
+    .get_result(conn)
+    .await?)
 }
 
 pub async fn user_is_allowed(

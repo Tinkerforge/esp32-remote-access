@@ -18,7 +18,7 @@
  */
 
 use actix_web::{post, web, HttpResponse, Responder};
-use diesel::{result::Error::NotFound, ExpressionMethods};
+use diesel::ExpressionMethods;
 use diesel_async::RunQueryDsl as _;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -65,8 +65,8 @@ pub async fn update_note(
         .execute(&mut conn)
         .await
     {
+        Ok(0) => return Err(Error::ChargerDoesNotExist.into()),
         Ok(_) => {}
-        Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
         Err(_err) => return Err(Error::InternalError.into()),
     }
 

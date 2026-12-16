@@ -20,10 +20,18 @@ async fn get_numbers(conn: &mut diesel_async::AsyncPgConnection) -> Result<(i64,
     use db_connector::schema::chargers::dsl::*;
     use db_connector::schema::users::dsl::*;
 
-    let num_users: i64 = users.count().get_result(conn).await?;
-    let num_devices: i64 = chargers.count().get_result(conn).await?;
+    let numbers = conn
+        .build_transaction()
+        .repeatable_read()
+        .read_only()
+        .run(async |conn| {
+            let num_users: i64 = users.count().get_result(conn).await?;
+            let num_devices: i64 = chargers.count().get_result(conn).await?;
+            Ok::<_, diesel::result::Error>((num_users, num_devices))
+        })
+        .await?;
 
-    Ok((num_users, num_devices))
+    Ok(numbers)
 }
 
 fn send_mail(state: &web::Data<AppState>, num_users: i64, num_devices: i64) -> Result<(), Error> {

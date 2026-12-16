@@ -18,9 +18,8 @@
  */
 
 use actix_web::{get, web, HttpRequest, Responder};
-use db_connector::models::refresh_tokens::RefreshToken;
-use diesel::{result::Error::NotFound, BelongingToDsl};
-use diesel_async::RunQueryDsl as _;
+use diesel::{ExpressionMethods, QueryDsl};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
@@ -28,11 +27,8 @@ use crate::{
     error::Error,
     middleware::get_token,
     models::session_scope::{response_with_cookies, SessionScope},
-    routes::{
-        auth::jwt_refresh::{delete_refresh_token, extract_token},
-        user::get_user,
-    },
-    utils::get_connection,
+    routes::auth::jwt_refresh::{delete_refresh_token, extract_token},
+    utils::{get_connection, lock_user},
     AppState,
 };
 
@@ -76,17 +72,19 @@ pub async fn delete_all_refresh_tokens(
     uid: uuid::Uuid,
     state: &web::Data<AppState>,
 ) -> actix_web::Result<()> {
-    let user = get_user(state, uid).await?;
+    use db_connector::schema::refresh_tokens::dsl::*;
 
+    // The user lock orders this against rotations, which consume and insert
+    // under the same lock.
     let mut conn = get_connection(state).await?;
-    match diesel::delete(RefreshToken::belonging_to(&user))
-        .execute(&mut conn)
-        .await
-    {
-        Ok(_) => {}
-        Err(NotFound) => {}
-        Err(_err) => return Err(Error::InternalError.into()),
-    }
+    conn.transaction::<_, Error, _>(async |conn| {
+        lock_user(conn, uid).await?;
+        diesel::delete(refresh_tokens.filter(user_id.eq(uid)))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
 
     Ok(())
 }

@@ -20,12 +20,14 @@
 use std::str::FromStr;
 
 use actix_web::web;
-use db_connector::models::authorization_tokens::AuthorizationToken;
 use db_connector::models::chargers::Charger;
+use db_connector::models::users::User;
 use diesel::result::Error::NotFound;
-use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
+use diesel::{
+    BoolExpressionMethods, ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper,
+};
 use diesel_async::pooled_connection::deadpool::Object as PoolObject;
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 #[cfg(not(test))]
 use lettre::message::header::ContentType;
 use lettre::message::IntoBody;
@@ -152,45 +154,183 @@ pub async fn get_last_charge_log_upload_hash(
     Ok(hashes)
 }
 
-pub async fn validate_auth_token(
-    token: String,
-    user_id: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<()> {
-    let token: AuthorizationToken = {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::authorization_tokens::dsl as authorization_tokens;
+/// Lock the user row so account changes for this user are serialized.
+/// Transactions that also lock chargers must lock users first.
+pub async fn lock_user(conn: &mut AsyncPgConnection, uid: uuid::Uuid) -> Result<User, Error> {
+    use db_connector::schema::users::dsl::*;
 
-        match authorization_tokens::authorization_tokens
-            .filter(authorization_tokens::user_id.eq(user_id))
-            .filter(authorization_tokens::token.eq(token))
-            .select(AuthorizationToken::as_select())
-            .get_result(&mut conn)
-            .await
-        {
-            Ok(v) => v,
-            Err(NotFound) => return Err(Error::AuthorizationTokenInvalid.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    if token.use_once && token.last_used_at.is_some() {
-        return Err(Error::AuthorizationTokenAlreadyUsed.into());
-    }
-
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::authorization_tokens::dsl as authorization_tokens;
-    match diesel::update(authorization_tokens::authorization_tokens)
-        .filter(authorization_tokens::id.eq(token.id))
-        .set(authorization_tokens::last_used_at.eq(chrono::Utc::now().naive_utc()))
-        .execute(&mut conn)
+    users
+        .find(uid)
+        .select(User::as_select())
+        .for_update()
+        .get_result(conn)
         .await
-    {
-        Ok(_) => {}
-        Err(_err) => return Err(Error::InternalError.into()),
+        .map_err(|err| match err {
+            NotFound => Error::UserDoesNotExist,
+            err => err.into(),
+        })
+}
+
+/// Lock the charger row so access changes for this charger are serialized.
+pub async fn lock_charger(conn: &mut AsyncPgConnection, cid: uuid::Uuid) -> Result<Charger, Error> {
+    use db_connector::schema::chargers::dsl::*;
+
+    chargers
+        .find(cid)
+        .select(Charger::as_select())
+        .for_update()
+        .get_result(conn)
+        .await
+        .map_err(|err| match err {
+            NotFound => Error::ChargerDoesNotExist,
+            err => err.into(),
+        })
+}
+
+const EMAIL_LOCK_NAMESPACE: i32 = 0x656d61;
+
+/// Serialize claims on an email address until the transaction ends. Needed
+/// because uniqueness also covers addresses reserved in `old_email`.
+pub async fn lock_email(conn: &mut AsyncPgConnection, mail: &str) -> Result<(), Error> {
+    diesel::sql_query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind::<diesel::sql_types::Integer, _>(EMAIL_LOCK_NAMESPACE)
+        .bind::<diesel::sql_types::Text, _>(mail)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether another account uses or reserves `mail`. Call after `lock_email`.
+pub async fn email_in_use(
+    conn: &mut AsyncPgConnection,
+    mail: &str,
+    except: Option<uuid::Uuid>,
+) -> Result<bool, Error> {
+    use db_connector::schema::users::dsl::*;
+
+    let mut query = users
+        .filter(email.eq(mail).or(old_email.eq(mail)))
+        .into_boxed();
+    if let Some(except) = except {
+        query = query.filter(id.ne(except));
+    }
+    Ok(diesel::select(diesel::dsl::exists(query))
+        .get_result(conn)
+        .await?)
+}
+
+/// Mark an authorization token as used. Single-use tokens succeed only once.
+pub async fn consume_auth_token(
+    conn: &mut AsyncPgConnection,
+    auth_token: &str,
+    uid: uuid::Uuid,
+) -> Result<(), Error> {
+    use db_connector::schema::authorization_tokens::dsl::*;
+
+    let used = diesel::update(
+        authorization_tokens
+            .filter(user_id.eq(uid))
+            .filter(token.eq(auth_token))
+            .filter(use_once.eq(false).or(last_used_at.is_null())),
+    )
+    .set(last_used_at.eq(chrono::Utc::now().naive_utc()))
+    .execute(conn)
+    .await?;
+    if used > 0 {
+        return Ok(());
     }
 
+    check_auth_token(conn, auth_token, uid).await?;
+    Err(Error::AuthorizationTokenAlreadyUsed)
+}
+
+/// Check that an authorization token could be consumed without consuming it.
+/// Used to reject requests before expensive work.
+pub async fn check_auth_token(
+    conn: &mut AsyncPgConnection,
+    auth_token: &str,
+    uid: uuid::Uuid,
+) -> Result<(), Error> {
+    use db_connector::schema::authorization_tokens::dsl::*;
+
+    let used_once: Option<(bool, Option<chrono::NaiveDateTime>)> = authorization_tokens
+        .filter(user_id.eq(uid))
+        .filter(token.eq(auth_token))
+        .select((use_once, last_used_at))
+        .first(conn)
+        .await
+        .optional()?;
+    match used_once {
+        None => Err(Error::AuthorizationTokenInvalid),
+        Some((true, Some(_))) => Err(Error::AuthorizationTokenAlreadyUsed),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Remove the access of `uids` to the charger, including their keys and
+/// grouping memberships. The caller must hold the charger lock.
+pub async fn revoke_access(
+    conn: &mut AsyncPgConnection,
+    cid: uuid::Uuid,
+    uids: &[uuid::Uuid],
+) -> Result<(), Error> {
+    use db_connector::schema::allowed_users::dsl as allowed_users;
+    use db_connector::schema::device_grouping_members::dsl as members;
+    use db_connector::schema::device_groupings::dsl as groupings;
+    use db_connector::schema::wg_keys::dsl as wg_keys;
+
+    diesel::delete(
+        allowed_users::allowed_users
+            .filter(allowed_users::charger_id.eq(cid))
+            .filter(allowed_users::user_id.eq_any(uids)),
+    )
+    .execute(conn)
+    .await?;
+    diesel::delete(
+        wg_keys::wg_keys
+            .filter(wg_keys::charger_id.eq(cid))
+            .filter(wg_keys::user_id.eq_any(uids)),
+    )
+    .execute(conn)
+    .await?;
+    diesel::delete(
+        members::device_grouping_members
+            .filter(members::charger_id.eq(cid))
+            .filter(
+                members::grouping_id.eq_any(
+                    groupings::device_groupings
+                        .filter(groupings::user_id.eq_any(uids))
+                        .select(groupings::id),
+                ),
+            ),
+    )
+    .execute(conn)
+    .await?;
     Ok(())
+}
+
+/// Delete the charger with all its keys and grants. Returns the users that
+/// had access. The caller must hold the charger lock.
+pub async fn delete_charger_records(
+    conn: &mut AsyncPgConnection,
+    cid: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>, Error> {
+    use db_connector::schema::allowed_users::dsl as allowed_users;
+    use db_connector::schema::chargers::dsl as chargers;
+    use db_connector::schema::wg_keys::dsl as wg_keys;
+
+    let removed_users =
+        diesel::delete(allowed_users::allowed_users.filter(allowed_users::charger_id.eq(cid)))
+            .returning(allowed_users::user_id)
+            .get_results(conn)
+            .await?;
+    diesel::delete(wg_keys::wg_keys.filter(wg_keys::charger_id.eq(cid)))
+        .execute(conn)
+        .await?;
+    diesel::delete(chargers::chargers.find(cid))
+        .execute(conn)
+        .await?;
+    Ok(removed_users)
 }
 
 pub fn send_email(email: &str, subject: &str, body: String, state: &web::Data<AppState>) {
@@ -378,6 +518,23 @@ pub(crate) async fn notify_state_change(
     state: web::Data<AppState>,
     bridge_state: web::Data<BridgeState<'_>>,
 ) {
+    // Removal notices take the same lock, so a snapshot taken before a removal
+    // is always delivered before the matching DeviceRemoved.
+    let ordering = bridge_state
+        .state_update_clients
+        .lock_charger_updates(charger_id)
+        .await;
+    notify_state_change_locked(charger_id, &state, &bridge_state, &ordering).await;
+}
+
+/// Like `notify_state_change` for callers that already hold the lock of
+/// `charger_id` from `lock_charger_updates`.
+pub(crate) async fn notify_state_change_locked(
+    charger_id: uuid::Uuid,
+    state: &web::Data<AppState>,
+    bridge_state: &web::Data<BridgeState<'_>>,
+    _ordering: &crate::routes::charger::get_devices::ChargerUpdatesGuard<'_>,
+) {
     use crate::routes::charger::get_devices::{
         ChargerStatus as Cs, GetChargerSchema, StateUpdateMessage,
     };
@@ -402,18 +559,31 @@ pub(crate) async fn notify_state_change(
     }
 
     let notifications: Vec<UserNotification> = {
-        let Ok(mut conn) = get_connection(&state).await else {
+        let Ok(mut conn) = get_connection(state).await else {
             log::error!("Failed to get database connection for fetching charger state");
             return;
         };
 
-        let charger: Charger = match chargers::chargers
-            .filter(chargers::id.eq(charger_id))
-            .select(Charger::as_select())
-            .get_result(&mut conn)
-            .await
-        {
-            Ok(c) => c,
+        let snapshot = conn
+            .build_transaction()
+            .repeatable_read()
+            .read_only()
+            .run(async |conn| {
+                let charger: Charger = chargers::chargers
+                    .filter(chargers::id.eq(charger_id))
+                    .select(Charger::as_select())
+                    .get_result(conn)
+                    .await?;
+                let allowed: Vec<AllowedUser> = allowed_users::allowed_users
+                    .filter(allowed_users::charger_id.eq(charger_id))
+                    .select(AllowedUser::as_select())
+                    .load(conn)
+                    .await?;
+                Ok::<_, diesel::result::Error>((charger, allowed))
+            })
+            .await;
+        let (charger, allowed) = match snapshot {
+            Ok(v) => v,
             Err(diesel::result::Error::NotFound) => {
                 log::warn!(
                     "notify_state_change: charger {charger_id} no longer exists, skipping notification"
@@ -422,19 +592,6 @@ pub(crate) async fn notify_state_change(
             }
             Err(err) => {
                 log::error!("Failed to fetch charger {charger_id} for state change: {err:?}");
-                return;
-            }
-        };
-
-        let allowed: Vec<AllowedUser> = match allowed_users::allowed_users
-            .filter(allowed_users::charger_id.eq(charger_id))
-            .select(AllowedUser::as_select())
-            .load(&mut conn)
-            .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                log::error!("Failed to fetch allowed users for charger {charger_id}: {err:?}");
                 return;
             }
         };
@@ -502,40 +659,35 @@ pub async fn set_last_charge_log_upload_hash(
     hash: Vec<u8>,
     state: &web::Data<AppState>,
 ) -> actix_web::Result<()> {
-    let mut current_hashes: Vec<Option<Vec<u8>>> = {
-        let mut conn = get_connection(state).await?;
-        use db_connector::schema::chargers::dsl::*;
-
-        match chargers
-            .filter(id.eq(charger_id))
-            .select(last_charge_log_upload_hash)
-            .get_result(&mut conn)
-            .await
-        {
-            Ok(hashes) => hashes,
-            Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    // Add new hash as Some(hash), keep only the last 5
-    current_hashes.push(Some(hash));
-    if current_hashes.len() > 5 {
-        current_hashes = current_hashes.split_off(current_hashes.len() - 5);
-    }
+    use db_connector::schema::chargers::dsl::*;
 
     let mut conn = get_connection(state).await?;
-    use db_connector::schema::chargers::dsl::*;
-    match diesel::update(chargers)
-        .filter(id.eq(charger_id))
-        .set(last_charge_log_upload_hash.eq(current_hashes))
-        .execute(&mut conn)
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(NotFound) => Err(Error::ChargerDoesNotExist.into()),
-        Err(_err) => Err(Error::InternalError.into()),
-    }
+    conn.transaction::<_, Error, _>(async |conn| {
+        let mut current_hashes: Vec<Option<Vec<u8>>> = chargers
+            .find(charger_id)
+            .select(last_charge_log_upload_hash)
+            .for_update()
+            .get_result(conn)
+            .await
+            .map_err(|err| match err {
+                NotFound => Error::ChargerDoesNotExist,
+                err => err.into(),
+            })?;
+
+        // Add new hash as Some(hash), keep only the last 5
+        current_hashes.push(Some(hash));
+        if current_hashes.len() > 5 {
+            current_hashes = current_hashes.split_off(current_hashes.len() - 5);
+        }
+
+        diesel::update(chargers.find(charger_id))
+            .set(last_charge_log_upload_hash.eq(current_hashes))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -543,29 +695,49 @@ mod tests {
     use crate::{
         routes::user::tests::{get_test_uuid, TestUser},
         tests::create_test_state,
-        utils::validate_auth_token,
+        utils::{consume_auth_token, get_connection},
     };
 
     #[actix_web::test]
-    async fn test_validate_auth_token() {
+    async fn test_consume_auth_token() {
         let (mut user, mail) = TestUser::random().await;
         user.login().await;
         let token = user.create_authorization_token(true).await;
         let user_id = get_test_uuid(&mail).await.unwrap();
         let state = create_test_state(None);
-        assert!(validate_auth_token(token.token.clone(), user_id, &state)
+        let mut conn = get_connection(&state).await.unwrap();
+        assert!(consume_auth_token(&mut conn, &token.token, user_id)
             .await
             .is_ok());
-        assert!(validate_auth_token(token.token, user_id, &state)
+        assert!(consume_auth_token(&mut conn, &token.token, user_id)
             .await
             .is_err());
 
         let token = user.create_authorization_token(false).await;
-        assert!(validate_auth_token(token.token.clone(), user_id, &state)
+        assert!(consume_auth_token(&mut conn, &token.token, user_id)
             .await
             .is_ok());
-        assert!(validate_auth_token(token.token, user_id, &state)
+        assert!(consume_auth_token(&mut conn, &token.token, user_id)
             .await
             .is_ok());
+    }
+
+    #[actix_web::test]
+    async fn single_use_auth_token_is_consumed_once_under_concurrency() {
+        let (mut user, mail) = TestUser::random().await;
+        user.login().await;
+        let token = user.create_authorization_token(true).await;
+        let user_id = get_test_uuid(&mail).await.unwrap();
+        let state = create_test_state(None);
+        let results = futures_util::future::join_all((0..10).map(|_| {
+            let state = state.clone();
+            let token = token.token.clone();
+            async move {
+                let mut conn = get_connection(&state).await.unwrap();
+                consume_auth_token(&mut conn, &token, user_id).await
+            }
+        }))
+        .await;
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
     }
 }

@@ -15,6 +15,25 @@ pub(crate) async fn remove<'a>(by_addr: &AddressMap<'a>, by_id: &IdMap<'a>, id: 
     }
 }
 
+/// Forget `socket` if it is still registered. Newer tunnels for the same
+/// charger are kept.
+pub(super) async fn remove_socket<'a>(
+    by_addr: &AddressMap<'a>,
+    by_id: &IdMap<'a>,
+    id: uuid::Uuid,
+    socket: &Socket<'a>,
+) {
+    let mut by_addr = by_addr.lock().await;
+    let mut by_id = by_id.lock().await;
+    if by_id
+        .get(&id)
+        .is_some_and(|current| Arc::ptr_eq(current, socket))
+    {
+        by_id.remove(&id);
+    }
+    by_addr.retain(|_, entry| !Arc::ptr_eq(entry, socket));
+}
+
 /// Writers always acquire address -> ID. Socket locks are only tried while
 /// holding these maps, never awaited. Updating both indices has no yield point.
 pub(super) async fn publish<'a>(

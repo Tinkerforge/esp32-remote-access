@@ -22,7 +22,13 @@ use actix_web::{get, web, Result};
 use std::path::PathBuf;
 use utoipa::IntoParams;
 
-use crate::utils::{get_charger_from_db, parse_uuid};
+use diesel::{result::Error::NotFound, ExpressionMethods, QueryDsl};
+use diesel_async::RunQueryDsl as _;
+
+use crate::{
+    error::Error,
+    utils::{get_connection, parse_uuid},
+};
 
 #[cfg(not(debug_assertions))]
 const STATIC_SERVE_FROM: &str = "/static/";
@@ -76,10 +82,26 @@ pub async fn get_webinterface(
     let device = parse_uuid(&query.charger)?;
     let user: uuid::Uuid = user.into();
 
-    crate::routes::charger::user_is_allowed(&state, user, device).await?;
+    // Check access and read the firmware in one query.
+    let firmware: String = {
+        use db_connector::schema::allowed_users::dsl as allowed_users;
+        use db_connector::schema::chargers::dsl as chargers;
 
-    let device = get_charger_from_db(device, &state).await?;
-    let firmware = device.firmware_version.replace('+', "_");
+        let mut conn = get_connection(&state).await?;
+        match allowed_users::allowed_users
+            .inner_join(chargers::chargers)
+            .filter(allowed_users::user_id.eq(user))
+            .filter(allowed_users::charger_id.eq(device))
+            .select(chargers::firmware_version)
+            .first::<String>(&mut conn)
+            .await
+        {
+            Ok(firmware) => firmware,
+            Err(NotFound) => return Err(Error::Unauthorized.into()),
+            Err(_err) => return Err(Error::InternalError.into()),
+        }
+    };
+    let firmware = firmware.replace('+', "_");
     let firmware = firmware.replace('.', "_");
     let firmware = format!("{firmware}_index.html");
     get_file(firmware)

@@ -98,6 +98,36 @@ impl Drop for CurrentChargeLogSendsRAII {
     }
 }
 
+static CHARGE_LOGS_IN_FLIGHT: std::sync::Mutex<Vec<(uuid::Uuid, [u8; 32])>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Reserves a charge log hash until its delivery and hash record finished, so
+/// a retry cannot pass the duplicate check in the meantime.
+struct ChargeLogInFlight {
+    charger_id: uuid::Uuid,
+    hash: [u8; 32],
+}
+
+impl ChargeLogInFlight {
+    fn reserve(charger_id: uuid::Uuid, hash: [u8; 32]) -> Option<Self> {
+        let mut in_flight = CHARGE_LOGS_IN_FLIGHT.lock().unwrap();
+        if in_flight.contains(&(charger_id, hash)) {
+            return None;
+        }
+        in_flight.push((charger_id, hash));
+        Some(Self { charger_id, hash })
+    }
+}
+
+impl Drop for ChargeLogInFlight {
+    fn drop(&mut self) {
+        CHARGE_LOGS_IN_FLIGHT
+            .lock()
+            .unwrap()
+            .retain(|entry| *entry != (self.charger_id, self.hash));
+    }
+}
+
 #[derive(Debug)]
 enum Error {
     UnknownPeer,
@@ -217,6 +247,24 @@ fn is_handshake_initiation(data: &[u8]) -> bool {
     matches!(
         boringtun::noise::Tunn::parse_incoming_packet(data),
         Ok(boringtun::noise::Packet::HandshakeInit(_))
+    )
+}
+
+/// Database errors count as existing so a transient failure does not drop a
+/// valid tunnel.
+async fn charger_exists(app_state: &web::Data<AppState>, charger_id: uuid::Uuid) -> bool {
+    use db_connector::schema::chargers::dsl as chargers;
+
+    let Ok(mut conn) = app_state.pool.get().await else {
+        return true;
+    };
+    !matches!(
+        chargers::chargers
+            .find(charger_id)
+            .select(chargers::id)
+            .first::<uuid::Uuid>(&mut conn)
+            .await,
+        Err(diesel::result::Error::NotFound)
     )
 }
 
@@ -506,7 +554,7 @@ pub async fn run_server(
                                 return;
                             }
                         };
-                    let Some(_) = super::registry::publish(
+                    let Some(published) = super::registry::publish(
                         &bridge_state.device_management_map,
                         &bridge_state.device_management_map_with_id,
                         id,
@@ -520,6 +568,26 @@ pub async fn run_server(
                         // Do not send a response for an unpublished tunnel.
                         return;
                     };
+                    // The charger was loaded before publishing. A deletion that
+                    // committed in between already ran its state cleanup, so
+                    // recheck and drop the tunnel ourselves. A stalled check
+                    // must not hold the discovery slot, the charger retries.
+                    let exists = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        charger_exists(&app_state, id),
+                    )
+                    .await
+                    .unwrap_or(false);
+                    if !exists {
+                        super::registry::remove_socket(
+                            &bridge_state.device_management_map,
+                            &bridge_state.device_management_map_with_id,
+                            id,
+                            &published,
+                        )
+                        .await;
+                        return;
+                    }
                     send_data(&bridge_state.socket, addr, &response);
                     // Keep discovery admission through reconnection bookkeeping
                     // so slow notifications cannot accumulate packet tasks.
@@ -634,6 +702,15 @@ pub async fn run_server(
                             let mut tun_sock = tunn_sock.lock().await;
                             let nack_packet =
                                 ManagementPacket::NackPacket(NackPacket::new(NackReason::Busy));
+                            tun_sock.send_packet(nack_packet);
+                            return;
+                        };
+                        let Some(_in_flight) = ChargeLogInFlight::reserve(id, packet.hash) else {
+                            log::error!("Charge log with the same hash from charger with id '{}' is still being sent, rejecting request", id);
+                            let mut tun_sock = tunn_sock.lock().await;
+                            let nack_packet = ManagementPacket::NackPacket(NackPacket::new(
+                                NackReason::OngoingRequest,
+                            ));
                             tun_sock.send_packet(nack_packet);
                             return;
                         };

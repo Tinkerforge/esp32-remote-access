@@ -66,6 +66,8 @@ pub enum Error {
     AuthorizationTokenInvalid,
     #[display("Authorization token already used")]
     AuthorizationTokenAlreadyUsed,
+    #[display("Another email change is already pending.")]
+    EmailChangePending,
 }
 
 impl error::ResponseError for Error {
@@ -97,6 +99,7 @@ impl error::ResponseError for Error {
             Self::InvalidRecoveryToken => StatusCode::BAD_REQUEST,
             Self::AuthorizationTokenInvalid => StatusCode::UNAUTHORIZED,
             Self::AuthorizationTokenAlreadyUsed => StatusCode::UNAUTHORIZED,
+            Self::EmailChangePending => StatusCode::CONFLICT,
         }
     }
 }
@@ -112,6 +115,13 @@ impl From<actix_web::error::Error> for Error {
             StatusCode::CONFLICT => Error::InternalError,
             _ => Error::InternalError,
         }
+    }
+}
+
+impl From<diesel::result::Error> for Error {
+    fn from(err: diesel::result::Error) -> Self {
+        log::error!("Database error: {err}");
+        Error::InternalError
     }
 }
 

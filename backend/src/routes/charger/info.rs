@@ -45,36 +45,30 @@ pub async fn charger_info(
     user: crate::models::uuid::Uuid,
 ) -> actix_web::Result<impl Responder> {
     let device_id = parse_uuid(charger.charger.as_str())?;
+    let user: uuid::Uuid = user.into();
 
-    let device: AllowedUser = {
+    let (device, (port, firmware_version, mtu)): (AllowedUser, (i32, String, Option<i32>)) = {
         let mut conn = get_connection(&state).await?;
         use db_connector::schema::allowed_users::dsl as allowed_users;
+        use db_connector::schema::chargers::dsl as chargers;
 
-        let user: uuid::Uuid = user.into();
         match allowed_users::allowed_users
+            .inner_join(chargers::chargers)
             .filter(allowed_users::user_id.eq(user))
             .filter(allowed_users::charger_id.eq(device_id))
-            .select(AllowedUser::as_select())
-            .get_result::<AllowedUser>(&mut conn)
+            .select((
+                AllowedUser::as_select(),
+                (
+                    chargers::webinterface_port,
+                    chargers::firmware_version,
+                    chargers::mtu,
+                ),
+            ))
+            .get_result(&mut conn)
             .await
         {
             Ok(device) => device,
             Err(NotFound) => return Err(Error::ChargerDoesNotExist.into()),
-            Err(_) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    let (port, firmware_version, mtu): (i32, String, Option<i32>) = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::chargers::dsl::*;
-
-        match chargers
-            .filter(id.eq(device_id))
-            .select((webinterface_port, firmware_version, mtu))
-            .get_result::<(i32, String, Option<i32>)>(&mut conn)
-            .await
-        {
-            Ok(v) => v,
             Err(_) => return Err(Error::InternalError.into()),
         }
     };

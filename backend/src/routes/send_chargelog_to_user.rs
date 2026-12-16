@@ -1,6 +1,9 @@
 use actix_multipart::form::{json::Json as MpJson, tempfile::TempFile, MultipartForm};
 use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use askama::Template;
+use db_connector::models::users::User;
+use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
+use diesel_async::RunQueryDsl as _;
 use lettre::message::IntoBody;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -10,12 +13,9 @@ use crate::{
     branding,
     error::Error,
     rate_limit::ChargerRateLimiter,
-    routes::{
-        charger::{add::password_matches, user_is_allowed},
-        user::get_user,
-    },
+    routes::{charger::add::password_matches, user::get_user},
     udp_server::packet::ChargeLogSendMetadata,
-    utils::{get_charger_from_db, parse_uuid, send_email_with_attachment},
+    utils::{get_charger_from_db, get_connection, parse_uuid, send_email_with_attachment},
     AppState,
 };
 
@@ -236,24 +236,35 @@ pub async fn send_charge_log_to_user<R: IntoBody + Send + 'static>(
 ) -> Result<(), Error> {
     let user_uuid = uuid::Uuid::from_u128(metadata.user_uuid);
 
-    // Check if the user is allowed to access this charger
-    user_is_allowed(state, user_uuid, device_uuid)
-        .await
-        .map_err(|e| {
-            log::error!(
-                "Failed to check if user '{}' is allowed to access charger '{}': {:?}",
-                user_uuid,
-                device_uuid,
-                e
-            );
-            Error::from(e)
-        })?;
+    // Check access and load the recipient in one query.
+    let user: User = {
+        use db_connector::schema::allowed_users::dsl as allowed_users;
+        use db_connector::schema::users::dsl as users;
 
-    // Get the user from the database
-    let user = get_user(state, user_uuid).await.map_err(|e| {
-        log::error!("Failed to get user '{}': {:?}", user_uuid, e);
-        Error::from(e)
-    })?;
+        let mut conn = get_connection(state).await.map_err(Error::from)?;
+        match allowed_users::allowed_users
+            .inner_join(users::users)
+            .filter(allowed_users::user_id.eq(user_uuid))
+            .filter(allowed_users::charger_id.eq(device_uuid))
+            .select(User::as_select())
+            .first(&mut conn)
+            .await
+        {
+            Ok(user) => user,
+            Err(diesel::result::Error::NotFound) => {
+                log::error!(
+                    "User '{}' is not allowed to access charger '{}'",
+                    user_uuid,
+                    device_uuid
+                );
+                return Err(Error::Unauthorized);
+            }
+            Err(err) => {
+                log::error!("Failed to get user '{}': {:?}", user_uuid, err);
+                return Err(Error::InternalError);
+            }
+        }
+    };
 
     // Use the language from the metadata packet
     let lang_str = &metadata.lang;

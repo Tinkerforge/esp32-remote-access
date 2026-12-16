@@ -1,4 +1,4 @@
-use diesel::{Connection, PgConnection};
+use diesel::{connection::SimpleConnection, Connection, PgConnection};
 use diesel_async::{
     pooled_connection::{
         deadpool::{Pool as DieselPool, PoolBuilder},
@@ -23,18 +23,25 @@ const MIGRATIONS: EmbeddedMigrations = embed_migrations!();
 /// that by opening a sync `PgConnection` on a blocking thread, where
 /// `diesel_migrations::MigrationHarness` works as a regular synchronous
 /// call.
+///
+/// An advisory lock makes concurrently starting servers apply migrations one
+/// after another instead of racing on the same pending list.
 pub async fn run_migrations() -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     tokio::task::spawn_blocking(
         move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let mut conn = PgConnection::establish(&url)?;
-            conn.run_pending_migrations(MIGRATIONS)?;
-            Ok(())
+            conn.batch_execute(&format!("SELECT pg_advisory_lock({MIGRATION_LOCK_ID})"))?;
+            let result = conn.run_pending_migrations(MIGRATIONS).map(|_| ());
+            conn.batch_execute(&format!("SELECT pg_advisory_unlock({MIGRATION_LOCK_ID})"))?;
+            result
         },
     )
     .await??;
     Ok(())
 }
+
+const MIGRATION_LOCK_ID: i64 = 0x6573_7033_325f_6d69;
 
 /**
  * Create a `diesel-async` connection pool.
@@ -58,10 +65,7 @@ pub fn test_connection_pool() -> Pool {
     build_pool(manager, 10)
 }
 
-fn build_pool(
-    manager: AsyncDieselConnectionManager<AsyncPgConnection>,
-    max_size: usize,
-) -> Pool {
+fn build_pool(manager: AsyncDieselConnectionManager<AsyncPgConnection>, max_size: usize) -> Pool {
     let builder: PoolBuilder<AsyncPgConnection> = DieselPool::builder(manager);
     builder
         .max_size(max_size)
@@ -80,7 +84,7 @@ mod tests {
 
     use diesel::{
         connection::SimpleConnection, migration::MigrationSource, Connection, ExpressionMethods,
-        OptionalExtension, QueryDsl, PgConnection, RunQueryDsl,
+        OptionalExtension, PgConnection, QueryDsl, RunQueryDsl,
     };
 
     use super::*;
@@ -191,79 +195,80 @@ mod tests {
             .expect("insert test user");
     }
 
-    fn delete_test_charger(conn: &mut PgConnection, charger_id: uuid::Uuid) {
-        use crate::schema::allowed_users::dsl as a;
-        use crate::schema::chargers::dsl as c;
-        // allowed_users has a FK to chargers, so delete allowed_users first.
-        let _ = diesel::delete(a::allowed_users.filter(a::charger_id.eq(charger_id))).execute(conn);
-        diesel::delete(c::chargers.filter(c::id.eq(charger_id)))
-            .execute(conn)
-            .expect("delete test charger");
-    }
-
     /// Run the migration's SQL directly. We don't go through the
-    /// migration framework because the migration is already recorded as
-    /// applied in `__diesel_schema_migrations` after the CI step
-    /// `diesel migration run`; we only want to exercise the SQL.
+    /// migration framework so it can be applied twice to check idempotency.
     fn run_migration_sql(conn: &mut PgConnection, sql: &str) {
         conn.batch_execute(sql).expect("migration SQL");
     }
 
-    /// Migrate the schema to the pre-state of the new data migration
-    /// (revert everything and re-apply everything except the new
-    /// migration). This is the only safe way to insert test data that
-    /// matches what the migration expects, without changing the schema
-    /// or polluting other tests.
-    ///
-    /// `MIGRATIONS` is iterated, `revert_all_migrations` reverts in
-    /// reverse applied order, and `run_migrations` (which takes a
-    /// slice) re-applies just the prefix we want.
-    fn revert_to_pre_migration_state(conn: &mut PgConnection, new_migration_name_substr: &str) {
-        let all = MIGRATIONS.migrations().expect("list migrations");
-        let new_idx = all
-            .iter()
-            .position(|m| m.name().to_string().contains(new_migration_name_substr))
-            .unwrap_or_else(|| {
-                panic!("could not find migration containing {new_migration_name_substr:?}")
-            });
-
-        // Drop test data first to avoid FK violations. Delete children
-        // before their parents: device_grouping_members and allowed_users
-        // and wg_keys depend on chargers, which depend on nothing.
-        // Tokens and groupings depend on users.
-        use crate::schema::device_grouping_members::dsl as dgm;
-        let _ = diesel::delete(dgm::device_grouping_members).execute(conn);
-        use crate::schema::allowed_users::dsl as a;
-        let _ = diesel::delete(a::allowed_users).execute(conn);
-        use crate::schema::wg_keys::dsl as w;
-        let _ = diesel::delete(w::wg_keys).execute(conn);
-        use crate::schema::refresh_tokens::dsl as rt;
-        let _ = diesel::delete(rt::refresh_tokens).execute(conn);
-        use crate::schema::recovery_tokens::dsl as rec;
-        let _ = diesel::delete(rec::recovery_tokens).execute(conn);
-        use crate::schema::verification::dsl as v;
-        let _ = diesel::delete(v::verification).execute(conn);
-        use crate::schema::authorization_tokens::dsl as at;
-        let _ = diesel::delete(at::authorization_tokens).execute(conn);
-        use crate::schema::device_groupings::dsl as dg;
-        let _ = diesel::delete(dg::device_groupings).execute(conn);
-        use crate::schema::chargers::dsl as c;
-        let _ = diesel::delete(c::chargers).execute(conn);
-        use crate::schema::users::dsl as u;
-        let _ = diesel::delete(u::users).execute(conn);
-
-        // Revert all migrations (in reverse applied order).
-        conn.revert_all_migrations(MIGRATIONS)
-            .expect("revert all migrations");
-
-        // Re-apply everything before the new migration.
-        conn.run_migrations(&all[..new_idx])
-            .expect("re-apply pre migrations");
+    /// A database only this test uses, so reverting migrations cannot affect
+    /// other processes using `DATABASE_URL`. Dropped with the guard.
+    struct ScratchDatabase {
+        admin_url: String,
+        name: String,
+        url: String,
     }
 
-    /// After the test, restore the schema to the post-migration state
-    /// by re-applying everything that was reverted.
-    fn restore_post_migration_state(conn: &mut PgConnection, new_migration_name_substr: &str) {
+    impl ScratchDatabase {
+        fn create() -> Self {
+            let admin_url = dotenvy::var("DATABASE_URL").expect("DATABASE_URL");
+            let name = format!("migration_test_{}", uuid::Uuid::new_v4().simple());
+            PgConnection::establish(&admin_url)
+                .expect("admin connection")
+                .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+                .expect("create scratch database");
+            let url = database_url_with_name(&admin_url, &name);
+            Self {
+                admin_url,
+                name,
+                url,
+            }
+        }
+    }
+
+    impl Drop for ScratchDatabase {
+        fn drop(&mut self) {
+            if let Ok(mut conn) = PgConnection::establish(&self.admin_url) {
+                let _ = conn.batch_execute(&format!(
+                    "DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)",
+                    self.name
+                ));
+            }
+        }
+    }
+
+    fn database_url_with_name(url: &str, name: &str) -> String {
+        let (base, query) = match url.split_once('?') {
+            Some((base, query)) => (base, Some(query)),
+            None => (url, None),
+        };
+        let authority = base.find("://").map(|i| i + 3).unwrap_or(0);
+        let path = base[authority..]
+            .find('/')
+            .map(|i| authority + i)
+            .unwrap_or(base.len());
+        let mut url = format!("{}/{name}", &base[..path]);
+        if let Some(query) = query {
+            url.push('?');
+            url.push_str(query);
+        }
+        url
+    }
+
+    #[test]
+    fn database_url_with_name_replaces_only_the_database() {
+        assert_eq!(
+            database_url_with_name("postgres://u:p@host:5432/db?sslmode=disable", "other"),
+            "postgres://u:p@host:5432/other?sslmode=disable"
+        );
+        assert_eq!(
+            database_url_with_name("postgres://u:p@host", "other"),
+            "postgres://u:p@host/other"
+        );
+    }
+
+    /// Apply every migration before the one under test.
+    fn migrate_to_pre_migration_state(conn: &mut PgConnection, new_migration_name_substr: &str) {
         let all = MIGRATIONS.migrations().expect("list migrations");
         let new_idx = all
             .iter()
@@ -272,11 +277,10 @@ mod tests {
                 panic!("could not find migration containing {new_migration_name_substr:?}")
             });
 
-        // Everything from new_idx onward is currently un-applied; re-apply
-        // them. This includes the new migration (whose down.sql is a
-        // no-op) and any later migrations.
-        conn.run_migrations(&all[new_idx..])
-            .expect("re-apply post migrations");
+        // Creates the migration bookkeeping table.
+        conn.applied_migrations().expect("setup migrations table");
+        conn.run_migrations(&all[..new_idx])
+            .expect("apply pre migrations");
     }
 
     const MIGRATION_SQL: &str =
@@ -305,18 +309,15 @@ mod tests {
     /// rejects (the original was a pure Flickr-base58 input).
     const BASE58_INTACT_TRUE_UID: i32 = 100_000;
 
-    #[tokio::test]
-    async fn reparse_misdecoded_zbase32_uids_migration() {
-        let pool = test_connection_pool();
-        let mut async_conn = pool.get().await.expect("connection");
-
-        let db_url = dotenvy::var("DATABASE_URL").expect("DATABASE_URL");
-        let mut conn = diesel::PgConnection::establish(&db_url).expect("sync connection");
+    #[test]
+    fn reparse_misdecoded_zbase32_uids_migration() {
+        let scratch = ScratchDatabase::create();
+        let mut conn = PgConnection::establish(&scratch.url).expect("scratch connection");
 
         // Set up the schema as it existed just before the new migration
         // ran, so the migration's WHERE clause (`uid > 257899`) applies
         // to the chargers we're about to insert.
-        revert_to_pre_migration_state(&mut conn, "reparse_misdecoded_zbase32_uids");
+        migrate_to_pre_migration_state(&mut conn, "reparse_misdecoded_zbase32_uids");
 
         // Insert fixtures.
         // Each charger that has a corresponding `allowed_users` row
@@ -414,14 +415,6 @@ mod tests {
         // Run the migration.
         run_migration_sql(&mut conn, MIGRATION_SQL);
 
-        // Sanity check: also pin one async query so async_conn is used.
-        let _ = diesel_async::RunQueryDsl::get_result::<i64>(
-            crate::schema::chargers::table.count(),
-            &mut async_conn,
-        )
-        .await
-        .expect("async count");
-
         // Assertions.
         assert_eq!(
             charger_uid(&mut conn, charger_a),
@@ -477,25 +470,5 @@ mod tests {
             charger_uid(&mut conn, charger_a),
             Some(RECOVERABLE_TRUE_UID)
         );
-
-        // Cleanup.
-        delete_test_charger(&mut conn, charger_a);
-        delete_test_charger(&mut conn, charger_b);
-        delete_test_charger(&mut conn, charger_c);
-        delete_test_charger(&mut conn, charger_low);
-        delete_test_charger(&mut conn, charger_unowned);
-        // The user rows were created with no other tables referencing them
-        // (the migration does not touch users), so a direct delete works.
-        {
-            use crate::schema::users::dsl as u;
-            diesel::delete(u::users)
-                .filter(u::id.eq_any(vec![user_a, user_b, user_c]))
-                .execute(&mut conn)
-                .expect("delete test users");
-        }
-
-        // Restore the post-migration schema so subsequent tests see the
-        // same state they would have seen without this test.
-        restore_post_migration_state(&mut conn, "reparse_misdecoded_zbase32_uids");
     }
 }

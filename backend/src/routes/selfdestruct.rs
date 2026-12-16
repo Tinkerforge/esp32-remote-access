@@ -1,17 +1,17 @@
 use actix_web::{delete, web, HttpRequest, HttpResponse, Responder};
 use db_connector::models::chargers::Charger;
-use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::AsyncConnection;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     error::Error,
     rate_limit::ChargerRateLimiter,
-    routes::charger::{
-        add::password_matches, get_devices::StateUpdateMessage, remove::remove_charger_from_state,
+    routes::charger::{add::password_matches, remove::remove_charger_from_state},
+    utils::{
+        delete_charger_records, get_charger_by_uid, get_charger_from_db, get_connection,
+        lock_charger, parse_uuid,
     },
-    utils::{get_charger_by_uid, get_charger_from_db, get_connection, parse_uuid},
     AppState, BridgeState,
 };
 
@@ -62,60 +62,28 @@ pub async fn selfdestruct(
     // funtion does also the rate limiting
     let device = get_charger(payload.0, &state, &rate_limiter, &req).await?;
 
-    let removed_users: Vec<uuid::Uuid> = {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::allowed_users::dsl as allowed_users;
-
-        match diesel::delete(
-            allowed_users::allowed_users.filter(allowed_users::charger_id.eq(device.id)),
-        )
-        .returning(allowed_users::user_id)
-        .get_results(&mut conn)
-        .await
-        {
-            Ok(users) => users,
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    };
-
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::wg_keys::dsl as wg_keys;
-
-        match diesel::delete(wg_keys::wg_keys.filter(wg_keys::charger_id.eq(device.id)))
-            .execute(&mut conn)
-            .await
-        {
-            Ok(_) => {}
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    }
-
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::chargers::dsl::*;
-
-        match diesel::delete(chargers.filter(id.eq(device.id)))
-            .execute(&mut conn)
-            .await
-        {
-            Ok(_) => {}
-            Err(_err) => return Err(Error::InternalError.into()),
-        }
-    }
+    let mut conn = get_connection(&state).await?;
+    let removed_users = conn
+        .transaction::<_, Error, _>(async |conn| {
+            let current = lock_charger(conn, device.id)
+                .await
+                .map_err(|err| match err {
+                    Error::ChargerDoesNotExist => Error::ChargerCredentialsWrong,
+                    err => err,
+                })?;
+            if current.password != device.password {
+                return Err(Error::ChargerCredentialsWrong);
+            }
+            delete_charger_records(conn, device.id).await
+        })
+        .await?;
+    drop(conn);
 
     remove_charger_from_state(device.id, &bridge_state).await;
-    for user_id in removed_users {
-        bridge_state
-            .state_update_clients
-            .send(
-                user_id,
-                StateUpdateMessage::DeviceRemoved {
-                    charger_id: device.id.to_string(),
-                },
-            )
-            .await;
-    }
+    bridge_state
+        .state_update_clients
+        .send_device_removed(device.id, removed_users)
+        .await;
 
     Ok(HttpResponse::Ok().body(()))
 }

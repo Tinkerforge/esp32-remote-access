@@ -27,11 +27,15 @@ use actix_web::{
 };
 use db_connector::models::verification::Verification;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
-use crate::{error::Error, utils::get_connection, AppState};
+use crate::{
+    error::Error,
+    utils::{get_connection, lock_user},
+    AppState,
+};
 
 #[derive(Deserialize, IntoParams)]
 struct Query {
@@ -78,24 +82,41 @@ pub async fn verify(state: web::Data<AppState>, ver: web::Query<Query>) -> impl 
 
     let mut conn = get_connection(&state).await?;
 
-    if let Err(_err) = diesel::update(users.find(verify.user))
-        .set((
-            email_verified.eq(true),
-            old_email.eq::<Option<String>>(None),
-            old_delivery_email.eq::<Option<String>>(None),
-        ))
-        .execute(&mut conn)
-        .await
-    {
-        return Err(Error::InternalError.into());
-    }
+    // Email changes and resends replace tokens under the user lock, so the token
+    // is only consumed if it still belongs to the current address.
+    conn.transaction::<_, Error, _>(async |conn| {
+        lock_user(conn, verify.user).await?;
+        let consumed = diesel::delete(
+            verification
+                .find(verify.id)
+                .filter(expiration.gt(chrono::Utc::now().naive_utc())),
+        )
+        .execute(conn)
+        .await?;
+        if consumed == 0 {
+            return Err(Error::InvalidPayload);
+        }
+        diesel::delete(verification.filter(user.eq(verify.user)))
+            .execute(conn)
+            .await?;
 
-    if let Err(_err) = diesel::delete(verification.find(verify.id))
-        .execute(&mut conn)
-        .await
-    {
-        return Err(Error::InternalError.into());
-    }
+        diesel::update(users.find(verify.user))
+            .set((
+                email_verified.eq(true),
+                old_email.eq::<Option<String>>(None),
+                old_delivery_email.eq::<Option<String>>(None),
+            ))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| match err {
+        Error::InvalidPayload | Error::UserDoesNotExist => {
+            ErrorBadRequest("Account was already verified or does not exist")
+        }
+        err => err.into(),
+    })?;
 
     Ok(Redirect::to(format!(
         "{}?verified=true",

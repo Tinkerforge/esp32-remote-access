@@ -19,65 +19,21 @@
 
 use actix_web::{delete, web, HttpResponse, Responder};
 use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     error::Error,
-    routes::charger::{get_devices::StateUpdateMessage, user_is_allowed},
+    routes::charger::has_access,
     udp_server::management::prompt_charger_to_remove_user,
-    utils::{get_connection, parse_uuid},
+    utils::{delete_charger_records, get_connection, lock_charger, parse_uuid, revoke_access},
     AppState, BridgeState,
 };
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct DeleteChargerSchema {
     charger: String,
-}
-
-pub async fn delete_all_keys(
-    cid: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> Result<(), actix_web::Error> {
-    use db_connector::schema::wg_keys::dsl::*;
-
-    let mut conn = get_connection(state).await?;
-    diesel::delete(wg_keys.filter(charger_id.eq(cid)))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
-    Ok(())
-}
-
-pub async fn delete_all_allowed_users(
-    cid: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> Result<(), actix_web::Error> {
-    use db_connector::schema::allowed_users::dsl::*;
-
-    let mut conn = get_connection(state).await?;
-    diesel::delete(allowed_users.filter(charger_id.eq(cid)))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
-    Ok(())
-}
-
-pub async fn delete_charger(
-    charger: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<()> {
-    use db_connector::schema::chargers::dsl::*;
-    let mut conn = get_connection(state).await?;
-    diesel::delete(chargers.filter(id.eq(charger)))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
-    Ok(())
 }
 
 pub async fn remove_charger_from_state(charger: uuid::Uuid, state: &web::Data<BridgeState<'_>>) {
@@ -98,56 +54,18 @@ pub async fn remove_charger_from_state(charger: uuid::Uuid, state: &web::Data<Br
     }
 }
 
-async fn is_last_user(cid: uuid::Uuid, state: &web::Data<AppState>) -> actix_web::Result<bool> {
-    let mut conn = get_connection(state).await?;
-    let count: i64 = {
-        use db_connector::schema::allowed_users::dsl::*;
-
-        allowed_users
-            .filter(charger_id.eq(cid))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?
-    };
-
-    Ok(count == 1)
-}
-
-pub async fn delete_keys_for_user(
-    device_id: uuid::Uuid,
-    uid: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<()> {
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::wg_keys::dsl::*;
-    diesel::delete(
-        wg_keys
-            .filter(user_id.eq(uid))
-            .filter(charger_id.eq(device_id)),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(|_| Error::InternalError)?;
-    Ok(())
-}
-
-async fn delete_allowed_user(
-    device_id: uuid::Uuid,
-    uid: uuid::Uuid,
-    state: &web::Data<AppState>,
-) -> actix_web::Result<()> {
-    let mut conn = get_connection(state).await?;
+pub(crate) async fn is_last_user(
+    conn: &mut AsyncPgConnection,
+    cid: uuid::Uuid,
+) -> Result<bool, Error> {
     use db_connector::schema::allowed_users::dsl::*;
-    diesel::delete(
-        allowed_users
-            .filter(user_id.eq(uid))
-            .filter(charger_id.eq(device_id)),
-    )
-    .execute(&mut conn)
-    .await
-    .map_err(|_| Error::InternalError)?;
-    Ok(())
+
+    let count: i64 = allowed_users
+        .filter(charger_id.eq(cid))
+        .count()
+        .get_result(conn)
+        .await?;
+    Ok(count == 1)
 }
 
 #[utoipa::path(
@@ -169,30 +87,50 @@ pub async fn remove(
     bridge_state: web::Data<BridgeState<'_>>,
 ) -> Result<impl Responder, actix_web::Error> {
     let device_id = parse_uuid(&data.charger)?;
-    user_is_allowed(&state, user_id.clone().into(), device_id).await?;
+    let removed_user: uuid::Uuid = user_id.into();
 
-    prompt_charger_to_remove_user(&bridge_state, device_id, user_id.clone().into()).await;
-    if is_last_user(device_id, &state).await? {
-        delete_all_keys(device_id, &state).await?;
-        delete_all_allowed_users(device_id, &state).await?;
+    // Grants hold this lock from their transaction through their notification.
+    // Holding it until the removal was announced keeps a concurrent regrant
+    // from being followed by a stale RemoveUser or DeviceRemoved.
+    let ordering = bridge_state
+        .state_update_clients
+        .lock_charger_updates(device_id)
+        .await;
 
-        delete_charger(device_id, &state).await?;
+    let mut conn = get_connection(&state).await?;
+    let charger_deleted = conn
+        .transaction::<_, Error, _>(async |conn| {
+            lock_charger(conn, device_id)
+                .await
+                .map_err(|err| match err {
+                    Error::ChargerDoesNotExist => Error::Unauthorized,
+                    err => err,
+                })?;
+            if !has_access(conn, removed_user, device_id).await? {
+                return Err(Error::Unauthorized);
+            }
+
+            if is_last_user(conn, device_id).await? {
+                delete_charger_records(conn, device_id).await?;
+                Ok(true)
+            } else {
+                revoke_access(conn, device_id, &[removed_user]).await?;
+                Ok(false)
+            }
+        })
+        .await?;
+    drop(conn);
+
+    prompt_charger_to_remove_user(&bridge_state, device_id, removed_user).await;
+    if charger_deleted {
         remove_charger_from_state(device_id, &bridge_state).await;
-    } else {
-        let removed_user: uuid::Uuid = user_id.clone().into();
-        delete_allowed_user(device_id, removed_user, &state).await?;
-        delete_keys_for_user(device_id, removed_user, &state).await?;
     }
 
     bridge_state
         .state_update_clients
-        .send(
-            user_id.into(),
-            StateUpdateMessage::DeviceRemoved {
-                charger_id: device_id.to_string(),
-            },
-        )
+        .send_device_removed_locked(&ordering, device_id, [removed_user])
         .await;
+    drop(ordering);
 
     Ok(HttpResponse::Ok())
 }
@@ -370,6 +308,55 @@ pub(crate) mod tests {
 
         assert_eq!(1, get_allowed_users_count(device_id).await);
         assert_eq!(5, get_wg_key_count(device_id).await);
+    }
+
+    #[actix_web::test]
+    async fn concurrent_removals_by_last_users_delete_the_charger() {
+        use db_connector::schema::chargers::dsl as chargers;
+
+        let app = App::new()
+            .configure(configure)
+            .wrap(JwtMiddleware)
+            .service(remove);
+        let app = test::init_service(app).await;
+
+        let (mut user1, _) = TestUser::random().await;
+        let (mut user2, _) = TestUser::random().await;
+        let token1 = user1.login().await.to_owned();
+        let token2 = user2.login().await.to_owned();
+        let device = user2.add_random_charger().await;
+        user2
+            .allow_user(
+                &user1.mail,
+                UserAuth::LoginKey(BASE64_STANDARD.encode(user1.get_login_key().await)),
+                &device,
+            )
+            .await;
+        let device_id = uuid::Uuid::from_str(&device.uuid).unwrap();
+
+        let responses = futures_util::future::join_all([token1, token2].map(|token| {
+            let req = test::TestRequest::delete()
+                .uri("/remove")
+                .cookie(Cookie::new("access_token", token))
+                .set_json(DeleteChargerSchema {
+                    charger: device.uuid.clone(),
+                })
+                .to_request();
+            test::call_service(&app, req)
+        }))
+        .await;
+        assert!(responses.iter().all(|resp| resp.status().is_success()));
+
+        let pool = test_connection_pool();
+        let mut conn = pool.get().await.unwrap();
+        let chargers_left: i64 = chargers::chargers
+            .filter(chargers::id.eq(device_id))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(chargers_left, 0);
+        assert_eq!(get_allowed_users_count(device_id).await, 0);
     }
 
     #[actix_web::test]

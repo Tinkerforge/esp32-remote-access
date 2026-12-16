@@ -20,11 +20,15 @@
 use actix_web::{post, web, HttpResponse, Responder};
 use db_connector::models::device_groupings::DeviceGrouping;
 use diesel::ExpressionMethods;
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{error::Error, utils::get_connection, AppState, BridgeState};
+use crate::{
+    error::Error,
+    utils::{get_connection, lock_user},
+    AppState, BridgeState,
+};
 
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct CreateGroupingSchema {
@@ -68,28 +72,33 @@ pub async fn create_grouping(
 
     let mut conn = get_connection(&state).await?;
 
-    if is_default {
-        diesel::update(groupings::device_groupings)
-            .filter(groupings::user_id.eq(user_uuid))
-            .filter(groupings::is_default.eq(true))
-            .set(groupings::is_default.eq(false))
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-    }
+    // The user lock serializes default changes, so the old default is always
+    // cleared before the new one is written.
+    let grouping = conn
+        .transaction::<_, Error, _>(async |conn| {
+            lock_user(conn, user_uuid).await?;
+            if is_default {
+                diesel::update(groupings::device_groupings)
+                    .filter(groupings::user_id.eq(user_uuid))
+                    .filter(groupings::is_default.eq(true))
+                    .set(groupings::is_default.eq(false))
+                    .execute(conn)
+                    .await?;
+            }
 
-    let new_grouping = DeviceGrouping {
-        id: uuid::Uuid::new_v4(),
-        name: name.clone(),
-        user_id: user_uuid,
-        is_default,
-    };
+            let new_grouping = DeviceGrouping {
+                id: uuid::Uuid::new_v4(),
+                name: name.clone(),
+                user_id: user_uuid,
+                is_default,
+            };
 
-    let grouping = diesel::insert_into(groupings::device_groupings)
-        .values(&new_grouping)
-        .get_result::<DeviceGrouping>(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
+            Ok(diesel::insert_into(groupings::device_groupings)
+                .values(&new_grouping)
+                .get_result::<DeviceGrouping>(conn)
+                .await?)
+        })
+        .await?;
 
     drop(conn);
     super::notify_groupings_changed(user_uuid, &bridge_state).await;

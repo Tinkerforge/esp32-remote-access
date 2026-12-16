@@ -19,7 +19,7 @@
 
 use actix_web::{put, web, HttpResponse, Responder};
 use diesel::{ExpressionMethods, QueryDsl};
-use diesel_async::RunQueryDsl as _;
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
@@ -30,7 +30,7 @@ use crate::{
         login::{validate_password, FindBy},
         register::hash_key,
     },
-    utils::get_connection,
+    utils::{get_connection, lock_user},
     AppState,
 };
 
@@ -70,7 +70,7 @@ pub async fn update_password(
 ) -> Result<impl Responder, actix_web::Error> {
     use db_connector::schema::users::dsl::*;
 
-    let _ = validate_password(
+    let user = validate_password(
         &data.old_login_key,
         FindBy::Uuid(uid.clone().into()),
         &state,
@@ -83,17 +83,26 @@ pub async fn update_password(
     };
 
     let mut conn = get_connection(&state).await?;
-    diesel::update(users.find::<uuid::Uuid>(uid.into()))
-        .set((
-            login_key.eq(new_hash),
-            secret_nonce.eq(&data.new_secret_nonce),
-            secret.eq(&data.new_encrypted_secret),
-            secret_salt.eq(&data.new_secret_salt),
-            login_salt.eq(&data.new_login_salt),
-        ))
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
+    conn.transaction::<_, Error, _>(async |conn| {
+        // Reject the change if the password changed since it was validated.
+        let current = lock_user(conn, user.id).await?;
+        if current.login_key != user.login_key {
+            return Err(Error::WrongCredentials);
+        }
+
+        diesel::update(users.find(user.id))
+            .set((
+                login_key.eq(new_hash),
+                secret_nonce.eq(&data.new_secret_nonce),
+                secret.eq(&data.new_encrypted_secret),
+                secret_salt.eq(&data.new_secret_salt),
+                login_salt.eq(&data.new_login_salt),
+            ))
+            .execute(conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
 
     Ok(HttpResponse::Ok())
 }

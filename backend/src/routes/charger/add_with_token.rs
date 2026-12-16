@@ -9,7 +9,7 @@ use crate::{
         register_charger, validate_charger_id as validate_charger_id_inner, AddChargerSchema,
         ChargerSchema,
     },
-    utils::{parse_uuid, validate_auth_token},
+    utils::{check_auth_token, get_connection, parse_uuid},
     AppState, BridgeState,
 };
 
@@ -75,8 +75,10 @@ pub async fn add_with_token(
 ) -> actix_web::Result<impl Responder> {
     let user_id = parse_uuid(&body.user_id)?;
 
-    // Validate the authorization token
-    validate_auth_token(body.token.clone(), user_id, &state).await?;
+    {
+        let mut conn = get_connection(&state).await?;
+        check_auth_token(&mut conn, &body.token, user_id).await?;
+    }
 
     let schema = AddChargerSchema {
         charger: body.charger.clone(),
@@ -84,7 +86,7 @@ pub async fn add_with_token(
         name: body.name.clone(),
         note: body.note.clone(),
     };
-    let resp = register_charger(state, bridge_state, schema, user_id).await?;
+    let resp = register_charger(state, bridge_state, schema, user_id, Some(&body.token)).await?;
 
     Ok(HttpResponse::Ok().json(resp))
 }

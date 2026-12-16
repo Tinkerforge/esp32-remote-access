@@ -19,9 +19,9 @@
 
 use actix_web::{error::ErrorBadRequest, put, web, HttpRequest, HttpResponse, Responder};
 use base64::Engine;
-use db_connector::models::{allowed_users::AllowedUser, wg_keys::WgKey};
-use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
-use diesel_async::RunQueryDsl as _;
+use db_connector::models::allowed_users::AllowedUser;
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
+use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -32,13 +32,15 @@ use crate::{
         auth::login::{validate_password, FindBy},
         user::get_user_id,
     },
+    udp_server::management::{cancel_user_removal, prompt_charger_to_remove_user},
     utils::{
-        get_charger_from_db, get_connection, notify_state_change, parse_uuid, validate_auth_token,
+        check_auth_token, consume_auth_token, get_charger_from_db, get_connection, lock_charger,
+        lock_user, notify_state_change_locked, parse_uuid,
     },
     AppState, BridgeState,
 };
 
-use super::add::{password_matches, Keys};
+use super::add::{add_wg_keys, password_matches, Keys};
 
 #[derive(Debug, Deserialize, Serialize, Clone, ToSchema)]
 pub enum UserAuth {
@@ -64,57 +66,28 @@ pub struct AllowUserSchema {
     note: String,
 }
 
-async fn add_keys(
-    state: &web::Data<AppState>,
-    keys: [super::add::Keys; 5],
-    uid: uuid::Uuid,
-    cid: uuid::Uuid,
-) -> actix_web::Result<()> {
-    let insert_keys: Vec<WgKey> = keys
-        .into_iter()
-        .map(|key| WgKey {
-            id: uuid::Uuid::new_v4(),
-            user_id: uid,
-            charger_id: cid,
-            charger_pub: key.charger_public,
-            web_private: key.web_private,
-            psk: key.psk,
-            web_address: key.web_address,
-            charger_address: key.charger_address,
-            connection_no: key.connection_no as i32,
-        })
-        .collect();
-
-    let mut conn = get_connection(state).await?;
-    use db_connector::schema::wg_keys::dsl::*;
-
-    diesel::insert_into(wg_keys)
-        .values(&insert_keys)
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-
-    Ok(())
-}
-
+/// Check the user's credentials without consuming anything. Returns the
+/// validated login key hash, which must still match when the grant is written.
 async fn authenticate_user(
     uid: uuid::Uuid,
     auth: &UserAuth,
     state: &web::Data<AppState>,
-) -> actix_web::Result<()> {
+) -> actix_web::Result<Option<String>> {
     match auth {
         UserAuth::LoginKey(key) => {
             let key = match base64::engine::general_purpose::STANDARD.decode(key) {
                 Ok(v) => v,
                 Err(_) => return Err(ErrorBadRequest("login_key is wrong base64")),
             };
-            let _ = validate_password(&key, FindBy::Uuid(uid), state).await?;
+            let user = validate_password(&key, FindBy::Uuid(uid), state).await?;
+            Ok(Some(user.login_key))
         }
         UserAuth::AuthToken(token) => {
-            validate_auth_token(token.to_owned(), uid, state).await?;
+            let mut conn = get_connection(state).await?;
+            check_auth_token(&mut conn, token, uid).await?;
+            Ok(None)
         }
     }
-    Ok(())
 }
 
 /// Add a user using device credentials and the target user's login key or authorization token.
@@ -156,64 +129,90 @@ pub async fn allow_user(
     } else {
         return Err(ErrorBadRequest("No user_uuid or email provided"));
     };
-    authenticate_user(allowed_uuid, &allow_user.user_auth, &state).await?;
+    let login_key = authenticate_user(allowed_uuid, &allow_user.user_auth, &state).await?;
 
-    let allow_user_inner = allow_user.into_inner();
-    let previous_added_at = {
-        let mut conn = get_connection(&state).await?;
+    let allow_user = allow_user.into_inner();
+    // Hold the update lock from the transaction through the notification, so
+    // a concurrent removal cannot announce itself or queue a RemoveUser for
+    // the charger after this grant. Like all holders, take it before a pool
+    // connection.
+    let ordering = bridge_state
+        .state_update_clients
+        .lock_charger_updates(cid)
+        .await;
+    let mut conn = get_connection(&state).await?;
+    // Discovery flushes queued commands without this lock, so withdraw a
+    // queued RemoveUser before the grant can commit.
+    let cancelled = cancel_user_removal(&bridge_state, cid, allowed_uuid).await;
+    let granted = conn.transaction::<_, Error, _>(async |conn| {
         use db_connector::schema::allowed_users::dsl::*;
-        allowed_users
+        use db_connector::schema::wg_keys::dsl as wg_keys;
+
+        let user = lock_user(conn, allowed_uuid).await?;
+        if let Some(key) = &login_key {
+            if user.login_key != *key {
+                return Err(Error::WrongCredentials);
+            }
+        }
+        if let UserAuth::AuthToken(token) = &allow_user.user_auth {
+            consume_auth_token(conn, token, allowed_uuid).await?;
+        }
+
+        let charger = lock_charger(conn, cid).await.map_err(|err| match err {
+            Error::ChargerDoesNotExist => Error::WrongCredentials,
+            err => err,
+        })?;
+        if charger.password != device.password {
+            return Err(Error::Unauthorized);
+        }
+
+        let previous_added_at = allowed_users
             .filter(user_id.eq(allowed_uuid))
             .filter(charger_id.eq(cid))
-            .select(AllowedUser::as_select())
-            .first::<AllowedUser>(&mut conn)
+            .select(added_at)
+            .first::<Option<chrono::NaiveDateTime>>(conn)
             .await
-            .optional()
-            .map_err(|_| Error::InternalError)?
-            .map(|existing| existing.added_at)
-    };
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::allowed_users::dsl::*;
-
+            .optional()?;
         diesel::delete(
             allowed_users
                 .filter(user_id.eq(allowed_uuid))
                 .filter(charger_id.eq(cid)),
         )
-        .execute(&mut conn)
-        .await
-        .map_err(|_| Error::InternalError)?;
-    }
-
-    {
-        let mut conn = get_connection(&state).await?;
-        use db_connector::schema::allowed_users::dsl::*;
+        .execute(conn)
+        .await?;
+        diesel::delete(
+            wg_keys::wg_keys
+                .filter(wg_keys::user_id.eq(allowed_uuid))
+                .filter(wg_keys::charger_id.eq(cid)),
+        )
+        .execute(conn)
+        .await?;
 
         let u = AllowedUser {
             id: uuid::Uuid::new_v4(),
             user_id: allowed_uuid,
             charger_id: cid,
-            charger_uid: device.uid,
+            charger_uid: charger.uid,
             valid: true,
-            name: Some(allow_user_inner.charger_name.clone()),
-            note: Some(allow_user_inner.note.clone()),
+            name: Some(allow_user.charger_name.clone()),
+            note: Some(allow_user.note.clone()),
             added_at: previous_added_at.unwrap_or_else(|| Some(chrono::Utc::now().naive_utc())),
         };
-
         diesel::insert_into(allowed_users)
             .values(u)
-            .execute(&mut conn)
-            .await
-            .map_err(|_| Error::InternalError)?;
-    }
+            .execute(conn)
+            .await?;
 
-    match add_keys(&state, allow_user_inner.wg_keys.clone(), allowed_uuid, cid).await {
-        Ok(_) => (),
-        Err(_err) => {}
-    }
+        add_wg_keys(conn, cid, allowed_uuid, &allow_user.wg_keys).await
+    }).await;
+    drop(conn);
 
-    notify_state_change(cid, state, bridge_state).await;
+    if granted.is_err() && cancelled {
+        prompt_charger_to_remove_user(&bridge_state, cid, allowed_uuid).await;
+    }
+    granted?;
+    notify_state_change_locked(cid, &state, &bridge_state, &ordering).await;
+    drop(ordering);
 
     Ok(HttpResponse::Ok().json(AllowUserResponse {
         user_id: allowed_uuid.to_string(),

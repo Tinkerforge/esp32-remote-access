@@ -304,6 +304,27 @@ pub async fn prompt_charger_to_remove_user(
     sock.send_packet(ManagementPacket::RemoveUserPacket(packet));
 }
 
+/// Withdraw `RemoveUser` commands for a user that regained access before the
+/// charger received them. Returns whether one was queued. Callers hold the
+/// update lock of `charger_id` from `lock_charger_updates`, which removals also
+/// hold while prompting.
+pub async fn cancel_user_removal(
+    bridge_state: &web::Data<BridgeState<'_>>,
+    charger_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) -> bool {
+    let socket = bridge_state
+        .device_management_map_with_id
+        .lock()
+        .await
+        .get(&charger_id)
+        .cloned();
+    if let Some(socket) = socket {
+        return socket.lock().await.cancel_queued_user_removal(user_id);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
