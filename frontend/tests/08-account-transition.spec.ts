@@ -1,11 +1,16 @@
 import { test, expect } from '@playwright/test';
-import { accountMenu, connectToChargerRemotely, login, logoutFromMenu, openAccountSettings, readBootIdThroughTunnel, testPassword1, testPassword2, testUser1Email, testUser2Email, testUserName2, testWallboxDomain, testWallboxUID, verifyEmail } from './common';
+import {
+  accountMenu, connectToChargerRemotely, expectChargerOnline, expectNoDevices, login, logoutFromMenu,
+  openAccountSettings, openAndCloseRemoteInterface, openChargerRemoteAccessSettings, readBootIdThroughTunnel,
+  removeChargerAccount, skipWithoutWallbox, testPassword1, testPassword2, testUser1Email, testUser2Email,
+  testUserName2, testWallboxDomain, testWallboxUID, verifyEmail,
+} from './common';
 
 test.describe.configure({ mode: 'serial' });
+skipWithoutWallbox();
 
 test('change accountname', async ({page}) => {
   test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
 
   await login(page, testUser1Email, testPassword1);
 
@@ -33,7 +38,6 @@ test('change accountname', async ({page}) => {
 });
 
 test('change password', async ({page}) => {
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
   await login(page, testUser2Email, testPassword1);
 
   await openAccountSettings(page);
@@ -49,18 +53,13 @@ test('change password', async ({page}) => {
 });
 
 test('connect to charger with new password', async ({page}) => {
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
   await login(page, testUser2Email, testPassword2);
 
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-  await expect(page.locator('.bg-success').first()).toBeVisible({timeout: 100_000});
-  await page.getByRole('button', { name: 'Connect' }).click();
-  await expect(page.locator('#interface').contentFrame().getByRole('heading', { name: 'Status' })).toBeVisible({timeout: 15_000});
-  await page.locator('#interface').contentFrame().getByRole('button', { name: 'Close remote access' }).click();
+  await expectChargerOnline(page);
+  await openAndCloseRemoteInterface(page);
 });
 
 test('an open remote access session reconnects after the charger reboots', async ({ page }) => {
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID');
   test.setTimeout(240_000);
 
   const device = new URL(testWallboxDomain);
@@ -111,16 +110,11 @@ test('an open remote access session reconnects after the charger reboots', async
 });
 
 test('remove charger', async ({page}) => {
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-  await page.goto(`${testWallboxDomain}/#status`);
-  await page.getByRole('button', { name: 'System' }).click();
-  await page.getByRole('button', { name: 'Remote Access' }).click();
+  await openChargerRemoteAccessSettings(page);
   // The charger can refresh the displayed email when it reconnects to the relay.
   const accountRow = page.getByRole('row', { name: testUser1Email })
     .or(page.getByRole('row', { name: testUser2Email }));
-  await accountRow.getByRole('button').click();
-  await page.getByRole('button', { name: 'Save' }).click();
-  await page.waitForTimeout(6000);
+  await removeChargerAccount(page, accountRow);
   await login(page, testUser2Email, testPassword2);
-  await expect(page.getByText('No devices registered yet. Please connect your device to this account to get started.')).toBeVisible();
+  await expectNoDevices(page);
 });

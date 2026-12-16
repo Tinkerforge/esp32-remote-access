@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { accountMenu, login, logoutFromMenu, openAccountSettings, testPassword1, testUser1Email, testUserName1 } from './common';
+import { openTokenPage } from './token_helpers';
 
 test('login', async ({ page }) => {
   await login(page, testUser1Email, testPassword1);
@@ -15,7 +16,7 @@ test('show account page', async ({ page }) => {
 test('navigation and logout', async ({ page }) => {
   await login(page, testUser1Email, testPassword1);
 
-  await page.getByRole('link', { name: 'Token' }).click();
+  await openTokenPage(page);
   await expect(page.getByRole('heading', { name: 'Create authorization token' })).toBeVisible();
 
   await openAccountSettings(page);

@@ -1,12 +1,19 @@
 import { test, expect } from '@playwright/test';
-import { configureChargerRelay, login, testDomain, testPassword1, testUser1Email, testWallboxDomain, testWallboxUID, waitForPasswordChargerRegistration, waitForTokenChargerRegistration } from './common';
+import {
+  configureChargerRelay, expectChargerOnline, expectNoDevices, login, openAndCloseRemoteInterface,
+  openChargerAddAccountDialog, openChargerRemoteAccessSettings, registerChargerWithToken, removeChargerAccount,
+  skipWithoutWallbox, testDomain, testPassword1, testUser1Email, waitForPasswordChargerRegistration,
+} from './common';
+import { openTokenPage } from './token_helpers';
+
+test.beforeEach(() => {
+  test.slow();
+  skipWithoutWallbox();
+});
 
 test('charger lifecycle', async ({ page }) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-
   await configureChargerRelay(page);
-  await page.getByRole('row', { name: 'of 5 accounts configured' }).getByRole('button').click();
+  await openChargerAddAccountDialog(page);
   await page.getByRole('textbox', { name: 'Email address' }).click();
   await page.getByRole('textbox', { name: 'Email address' }).fill(testUser1Email);
   const registrationPassword = page.getByRole('dialog').getByLabel('Password', { exact: true });
@@ -15,44 +22,26 @@ test('charger lifecycle', async ({ page }) => {
   await waitForPasswordChargerRegistration(page);
 
   await login(page, testUser1Email, testPassword1);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-  await expect(page.locator('.bg-success').first()).toBeVisible({timeout: 100_000});
-  await page.getByRole('button', { name: 'Connect' }).click();
-  await expect(page.locator('#interface').contentFrame().getByRole('heading', { name: 'Status' })).toBeVisible({timeout: 15_000});
-  await page.locator('#interface').contentFrame().getByRole('button', { name: 'Close remote access' }).click();
+  await expectChargerOnline(page);
+  await openAndCloseRemoteInterface(page);
 
-  await page.goto(testWallboxDomain + '/#status');
-  await page.getByRole('button', { name: 'System' }).click();
-  await page.getByRole('button', { name: 'Remote Access' }).click();
-  await page.getByRole('row', { name: testUser1Email }).getByRole('button').click();
-  await page.getByRole('button', { name: 'Save' }).click();
-  await page.waitForTimeout(6000);
+  await openChargerRemoteAccessSettings(page);
+  await removeChargerAccount(page, page.getByRole('row', { name: testUser1Email }));
   await page.goto(testDomain);
-  await expect(page.getByText('No devices registered yet. Please connect your device to this account to get started.')).toBeVisible();
+  await expectNoDevices(page);
 });
 
 test('add charger with auth token', async ({page}) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-
   await login(page, testUser1Email, testPassword1);
 
-  await page.getByRole('link', { name: 'Token' }).click();
+  await openTokenPage(page);
   await page.getByRole('textbox', { name: 'Name' }).fill('Test');
   await page.getByRole('button', { name: 'Create token' }).click();
   const token = await page.getByRole('textbox').nth(1).inputValue();
 
-  await configureChargerRelay(page);
-  await page.getByRole('row', { name: 'of 5 accounts configured' }).getByRole('button').click();
-  await page.getByLabel('Authorization method').selectOption('token');
-  await page.getByLabel('Authorization token').fill(token);
-  await page.getByRole('button', { name: 'Add' }).click();
-  await waitForTokenChargerRegistration(page);
+  await registerChargerWithToken(page, token);
 
   await page.goto(testDomain);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-  await expect(page.locator('.bg-success').first()).toBeVisible({timeout: 100_000});
-  await page.getByRole('button', { name: 'Connect' }).click();
-  await expect(page.locator('#interface').contentFrame().getByRole('heading', { name: 'Status' })).toBeVisible({timeout: 15_000});
-  await page.locator('#interface').contentFrame().getByRole('button', { name: 'Close remote access' }).click();
+  await expectChargerOnline(page);
+  await openAndCloseRemoteInterface(page);
 });

@@ -1,8 +1,8 @@
 import { test, expect } from '@playwright/test';
-import { login, testPassword1, testUser1Email, testWallboxDomain, testWallboxUID } from './common';
+import { login, skipWithoutWallbox, testPassword1, testUser1Email } from './common';
 
 test('recovery page working', async ({page}) => {
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
+  skipWithoutWallbox();
 
   await login(page, testUser1Email, testPassword1);
   await page.getByRole('button', { name: 'Connect' }).click();

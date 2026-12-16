@@ -1,5 +1,6 @@
-import { expect, Page } from "@playwright/test";
+import { expect, Locator, Page, test } from "@playwright/test";
 import { MailiskClient } from "mailisk";
+import { createToken, openTokenPage } from "./token_helpers";
 
 function getOptionalEnvVar(name: string, defaultValue: string = ""): string {
   return process.env[name] || defaultValue;
@@ -38,6 +39,14 @@ export const testUser1Email = testUser1Value && mailiskNamespaceValue ? `${testU
 export const testUser2Email = testUser2Value && mailiskNamespaceValue ? `${testUser2Value}@${mailiskNamespaceValue}.mailisk.net` : '';
 export const testWallboxDomain = getOptionalEnvVar('TEST_WALLBOX_DOMAIN');
 export const testWallboxUID = getOptionalEnvVar('TEST_WALLBOX_UID');
+
+export function testOrigin() {
+  return new URL(testDomain).origin;
+}
+
+export function skipWithoutWallbox() {
+  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
+}
 
 // Helper function to ensure mailisk is configured when needed
 export function ensureMailiskConfigured() {
@@ -172,8 +181,50 @@ export async function waitForPasswordChargerRegistration(page: Page) {
 }
 
 export async function waitForTokenChargerRegistration(page: Page) {
-    await expect(page.getByText('Registering')).toBeVisible({ timeout: 90_000 });
-    await expect(page.getByText('Registering')).toBeHidden({ timeout: 90_000 });
+  await expect(page.getByText('Registering')).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByText('Registering')).toBeHidden({ timeout: 90_000 });
+}
+
+export async function openChargerAddAccountDialog(page: Page) {
+  await page.getByRole('row', { name: 'of 5 accounts configured' }).getByRole('button').click();
+}
+
+export async function registerChargerWithToken(page: Page, token: string) {
+  await configureChargerRelay(page);
+  await openChargerAddAccountDialog(page);
+  await page.getByLabel('Authorization method').selectOption('token');
+  await page.getByLabel('Authorization token').fill(token);
+  await page.getByRole('button', { name: 'Add' }).click();
+  await waitForTokenChargerRegistration(page);
+}
+
+export async function expectChargerOnline(page: Page) {
+  await expect(page.locator('tbody')).toContainText(testWallboxUID);
+  await expect(page.locator('.bg-success').first()).toBeVisible({timeout: 100_000});
+}
+
+export async function openAndCloseRemoteInterface(page: Page) {
+  await page.getByRole('button', { name: 'Connect' }).click();
+  const device = page.locator('#interface').contentFrame();
+  await expect(device.getByRole('heading', { name: 'Status' })).toBeVisible({timeout: 15_000});
+  await device.getByRole('button', { name: 'Close remote access' }).click();
+}
+
+export async function expectNoDevices(page: Page) {
+  await expect(page.getByText('No devices registered yet. Please connect your device to this account to get started.')).toBeVisible();
+}
+
+export async function openChargerRemoteAccessSettings(page: Page) {
+  await page.goto(`${testWallboxDomain}/#status`);
+  await page.getByRole('button', { name: 'System' }).click();
+  await page.getByRole('button', { name: 'Remote Access' }).click();
+}
+
+export async function removeChargerAccount(page: Page, accountRow: Locator) {
+  await accountRow.getByRole('button').click();
+  await page.getByRole('button', { name: 'Save' }).click();
+  // Give the wallbox a moment to apply the new configuration.
+  await page.waitForTimeout(6000);
 }
 
 export async function ensureChargerConnected(page: Page, email: string, password: string): Promise<void> {
@@ -186,61 +237,35 @@ export async function ensureChargerConnected(page: Page, email: string, password
 
   await login(page, email, password);
 
-  // Already connected — nothing to do.
   const chargerVisible = await page.locator('tbody').getByText(testWallboxUID).count() > 0;
   if (chargerVisible) {
     return;
   }
 
-  // Create an auth token on the account.
-  await page.getByRole('link', { name: 'Token' }).click();
-  const tokenName = `Test ${Date.now()}`;
-  await page.getByRole('textbox', { name: 'Name' }).fill(tokenName);
-  const createResponse = page.waitForResponse((response) =>
-    response.url().includes('/user/create_authorization_token') &&
-    response.request().method() === 'POST'
-  );
-  await page.getByRole('button', { name: 'Create token' }).click();
-  expect((await createResponse).status()).toBe(201);
+  await openTokenPage(page);
   // Used tokens from earlier tests show a masked placeholder in their textbox.
-  const tokenItem = page.locator('.token-item', { hasText: tokenName });
-  await expect(tokenItem).toBeVisible();
+  const tokenItem = await createToken(page, `Test ${Date.now()}`);
   const token = await tokenItem.getByRole('textbox').inputValue();
 
-  // Register the wallbox using the token.
-  await configureChargerRelay(page);
-  await page.getByRole('row', { name: 'of 5 accounts configured' }).getByRole('button').click();
-  await page.getByLabel('Authorization method').selectOption('token');
-  await page.getByLabel('Authorization token').fill(token);
-  await page.getByRole('button', { name: 'Add' }).click();
-  await waitForTokenChargerRegistration(page);
+  await registerChargerWithToken(page, token);
 
-  // Verify the wallbox shows up under the account and is online.
-    await page.goto(testDomain);
-    await expect(page.locator('tbody')).toContainText(testWallboxUID);
-    await expect(page.locator('.bg-success').first()).toBeVisible({timeout: 100_000});
+  await page.goto(testDomain);
+  await expectChargerOnline(page);
+}
+
+export async function ensureChargerDisconnected(page: Page, email: string): Promise<void> {
+  if (!testWallboxDomain || !email) {
+    // Nothing to clean up if required env vars are missing.
+    return;
   }
 
-  export async function ensureChargerDisconnected(page: Page, email: string): Promise<void> {
-    if (!testWallboxDomain || !email) {
-      // Nothing to clean up if required env vars are missing.
-      return;
-    }
+  await openChargerRemoteAccessSettings(page);
 
-    await page.goto(testWallboxDomain + '/#status');
-    await page.getByRole('button', { name: 'System' }).click();
-    await page.getByRole('button', { name: 'Remote Access' }).click();
-
-    // If the user row isn't there, the wallbox is already disconnected.
-    const userRow = page.getByRole('row', { name: email });
-    if (await userRow.count() === 0) {
-      return;
-    }
-
-    // Click the action button (trash) for the user row, then save.
-    await userRow.getByRole('button').click();
-    await page.getByRole('button', { name: 'Save' }).click();
-
-    // Give the wallbox a moment to apply the new configuration.
-    await page.waitForTimeout(6000);
+  // If the user row isn't there, the wallbox is already disconnected.
+  const userRow = page.getByRole('row', { name: email });
+  if (await userRow.count() === 0) {
+    return;
   }
+
+  await removeChargerAccount(page, userRow);
+}

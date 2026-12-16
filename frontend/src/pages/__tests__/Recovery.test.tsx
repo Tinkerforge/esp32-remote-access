@@ -82,6 +82,28 @@ const fillPasswords = (first: string, second: string = first) => {
     fireEvent.change(confirmPassword, { target: { value: second } });
 };
 
+// jsdom's FileList is not constructible, so this stub provides the members the component uses.
+const fileList = (...files: File[]) => ({
+    ...files,
+    length: files.length,
+    item: (index: number) => files[index] ?? null,
+    [Symbol.iterator]: () => files[Symbol.iterator](),
+}) as unknown as FileList;
+
+const jsonFile = (content: unknown) =>
+    new File([JSON.stringify(content)], 'recovery.json', { type: 'application/json' });
+
+const fileInputWith = (files: FileList | null) => {
+    const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: files });
+    return fileInput;
+};
+
+const openNoFileWarning = async () => {
+    fireEvent.submit(screen.getByTestId('form'));
+    return await waitFor(() => screen.getByText('recovery.no_file_warning_proceed') as HTMLButtonElement);
+};
+
 describe('Recovery page - expiration check', () => {
     it('shows an alert and routes home when the token check returns no data', async () => {
         mockExpiration(null);
@@ -107,9 +129,7 @@ describe('Recovery page - form validation', () => {
         render(<Recovery />);
 
         fillPasswords('FirstPassword1!', 'DifferentPassword2!');
-
-        const form = screen.getByTestId('form');
-        fireEvent.submit(form);
+        fireEvent.submit(screen.getByTestId('form'));
 
         await waitFor(() => {
             expect(screen.queryByText('recovery.no_file_warning_heading')).toBeNull();
@@ -123,20 +143,8 @@ describe('Recovery page - form validation', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
         const file = new File(['not json'], 'recovery.txt', { type: 'text/plain' });
-        // jsdom's FileList isn't directly constructible — wrap in a stub that
-        // satisfies the few members the component touches.
-        const fileList = {
-            length: 1,
-            item: (i: number) => (i === 0 ? file : null),
-            0: file,
-            [Symbol.iterator]: function* () { yield file; },
-        } as unknown as FileList;
-
-        Object.defineProperty(fileInput, 'files', { configurable: true, value: fileList });
-
-        fireEvent.change(fileInput);
+        fireEvent.change(fileInputWith(fileList(file)));
 
         await waitFor(() => {
             expect(screen.getByText('recovery.invalid_file')).toBeInTheDocument();
@@ -145,26 +153,12 @@ describe('Recovery page - form validation', () => {
 });
 
 describe('Recovery page - file upload', () => {
-    // Email/secret/hash are populated so JSON.parse succeeds, but the
-    // embedded hash is wrong so the SHA-256 check fails inside the
-    // component — which is the "invalid_file" branch we want to cover.
-    const makeRecoveryFile = (secret: string) =>
-        new File(
-            [JSON.stringify({ email: 'e@example.com', secret, hash: 'wrong' })],
-            'recovery.json',
-            { type: 'application/json' },
-        );
-
     it('marks the file as invalid when the SHA-256 hash does not match', async () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        const file = makeRecoveryFile('ignored');
-        const fileList = { length: 1, item: () => file, 0: file, [Symbol.iterator]: function* () { yield file; } } as unknown as FileList;
-        const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
-        Object.defineProperty(fileInput, 'files', { configurable: true, value: fileList });
-
-        fireEvent.change(fileInput);
+        const file = jsonFile({ email: 'e@example.com', secret: 'ignored', hash: 'wrong' });
+        fireEvent.change(fileInputWith(fileList(file)));
 
         await waitFor(() => {
             expect(screen.getByText('recovery.invalid_file')).toBeInTheDocument();
@@ -175,11 +169,7 @@ describe('Recovery page - file upload', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        const file = new File([JSON.stringify({ foo: 'bar' })], 'recovery.json', { type: 'application/json' });
-        const fileList = { length: 1, item: () => file, 0: file, [Symbol.iterator]: function* () { yield file; } } as unknown as FileList;
-        const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
-        Object.defineProperty(fileInput, 'files', { configurable: true, value: fileList });
-
+        const fileInput = fileInputWith(fileList(jsonFile({ foo: 'bar' })));
         await act(async () => {
             fireEvent.change(fileInput);
         });
@@ -193,12 +183,8 @@ describe('Recovery page - file upload', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
-        // null files triggers the early-return guard at the top of onChange.
-        Object.defineProperty(fileInput, 'files', { configurable: true, value: null });
-
-        // The handler returns before writing any state, so the input must
-        // remain marked valid (no `invalid` class).
+        // Without files the handler returns before writing any state, so the input stays valid.
+        const fileInput = fileInputWith(null);
         await act(async () => {
             fireEvent.change(fileInput);
         });
@@ -210,15 +196,8 @@ describe('Recovery page - file upload', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        const fileInput = screen.getByTestId('file-input') as HTMLInputElement;
-        // A file list with length 0 means item(0) yields null.
-        const emptyFileList = {
-            length: 0,
-            item: () => null,
-            [Symbol.iterator]: function* () {},
-        } as unknown as FileList;
-        Object.defineProperty(fileInput, 'files', { configurable: true, value: emptyFileList });
-
+        // An empty file list makes item(0) return null.
+        const fileInput = fileInputWith(fileList());
         await act(async () => {
             fireEvent.change(fileInput);
         });
@@ -234,15 +213,10 @@ describe('Recovery page - successful recovery submission', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        fireEvent.submit(screen.getByTestId('form'));
-
-        const proceed = await waitFor(() =>
-            screen.getByText('recovery.no_file_warning_proceed') as HTMLButtonElement,
-        );
+        const proceed = await openNoFileWarning();
         expect(proceed.disabled).toBe(true);
 
-        const ack = screen.getByLabelText('recovery.no_file_warning_ack');
-        fireEvent.click(ack);
+        fireEvent.click(screen.getByLabelText('recovery.no_file_warning_ack'));
         expect(proceed.disabled).toBe(false);
 
         await act(async () => {
@@ -270,13 +244,8 @@ describe('Recovery page - successful recovery submission', () => {
         render(<Recovery />);
         fillPasswords('ValidPass123!');
 
-        fireEvent.submit(screen.getByTestId('form'));
-
-        const proceed = await waitFor(() =>
-            screen.getByText('recovery.no_file_warning_proceed') as HTMLButtonElement,
-        );
-        const ack = screen.getByLabelText('recovery.no_file_warning_ack');
-        fireEvent.click(ack);
+        const proceed = await openNoFileWarning();
+        fireEvent.click(screen.getByLabelText('recovery.no_file_warning_ack'));
 
         await act(async () => {
             fireEvent.click(proceed);

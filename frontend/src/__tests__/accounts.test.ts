@@ -12,17 +12,21 @@ async function loadModule(stored: unknown[] = [first, second]) {
     return await import('../accounts');
 }
 
+const channels: BroadcastChannel[] = [];
+
+function openChannel() {
+    const channel = new BroadcastChannel('accounts');
+    channels.push(channel);
+    return channel;
+}
+
+function listen() {
+    const events: AccountEvent[] = [];
+    openChannel().onmessage = (event) => events.push(event.data);
+    return events;
+}
+
 describe('accounts', () => {
-    const channels: BroadcastChannel[] = [];
-
-    function listen() {
-        const channel = new BroadcastChannel('accounts');
-        channels.push(channel);
-        const events: AccountEvent[] = [];
-        channel.onmessage = (event) => events.push(event.data);
-        return events;
-    }
-
     beforeEach(() => {
         window.localStorage.clear();
         window.sessionStorage.clear();
@@ -156,9 +160,7 @@ describe('accounts', () => {
         accounts.onAccountEvent(listener);
 
         window.localStorage.setItem('accounts', JSON.stringify([first, second]));
-        const channel = new BroadcastChannel('accounts');
-        channels.push(channel);
-        channel.postMessage({ type: 'account-added', accountId: second.id });
+        openChannel().postMessage({ type: 'account-added', accountId: second.id });
 
         await vi.waitFor(() => expect(listener).toHaveBeenCalledWith({ type: 'account-added', accountId: second.id }));
         expect(accounts.accounts.value).toEqual([first, second]);

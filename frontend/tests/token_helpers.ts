@@ -1,5 +1,25 @@
 import { expect, Page } from '@playwright/test';
-import { testDomain } from './common';
+
+export async function openTokenPage(page: Page) {
+  await page.getByRole('link', { name: 'Token' }).click();
+}
+
+export function tokenItem(page: Page, name: string) {
+  return page.locator('.token-item', { hasText: name });
+}
+
+export async function tokenNames(page: Page) {
+  return (await page.locator('.token-item h6').allTextContents()).map((name) => name.trim());
+}
+
+export async function submitTokenCreation(page: Page) {
+  const createResponse = page.waitForResponse((response) =>
+    response.url().includes('/user/create_authorization_token') &&
+    response.request().method() === 'POST'
+  );
+  await page.getByRole('button', { name: 'Create token' }).click();
+  expect((await createResponse).status()).toBe(201);
+}
 
 export async function createToken(page: Page, name: string, useOnce = true) {
   await page.getByRole('textbox', { name: 'Name' }).fill(name);
@@ -9,16 +29,11 @@ export async function createToken(page: Page, name: string, useOnce = true) {
     await useOnceSwitch.click();
   }
 
-  const createResponse = page.waitForResponse((response) =>
-    response.url().includes('/user/create_authorization_token') &&
-    response.request().method() === 'POST'
-  );
-  await page.getByRole('button', { name: 'Create token' }).click();
-  expect((await createResponse).status()).toBe(201);
+  await submitTokenCreation(page);
 
-  const tokenItem = page.locator('.token-item', { hasText: name });
-  await expect(tokenItem).toBeVisible();
-  return tokenItem;
+  const item = tokenItem(page, name);
+  await expect(item).toBeVisible();
+  return item;
 }
 
 export async function deleteToken(page: Page, name: string) {
@@ -27,8 +42,8 @@ export async function deleteToken(page: Page, name: string) {
     await searchInput.fill('');
   }
 
-  const tokenItem = page.locator('.token-item', { hasText: name });
-  if (await tokenItem.count() === 0) {
+  const item = tokenItem(page, name);
+  if (await item.count() === 0) {
     return;
   }
 
@@ -36,9 +51,9 @@ export async function deleteToken(page: Page, name: string) {
     response.url().includes('/user/delete_authorization_token') &&
     response.request().method() === 'DELETE'
   );
-  await tokenItem.getByRole('button', { name: 'Delete' }).click();
+  await item.getByRole('button', { name: 'Delete' }).click();
   expect((await deleteResponse).status()).toBe(200);
-  await expect(tokenItem).not.toBeVisible();
+  await expect(item).not.toBeVisible();
 }
 
 async function visibleTokenNames(page: Page, names: string[]) {
@@ -52,8 +67,4 @@ async function visibleTokenNames(page: Page, names: string[]) {
 
 export async function expectVisibleTokenOrder(page: Page, expectedNames: string[]) {
   await expect.poll(() => visibleTokenNames(page, expectedNames), { timeout: 5_000 }).toEqual(expectedNames);
-}
-
-export function testOrigin() {
-  return new URL(testDomain).origin;
 }

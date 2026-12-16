@@ -1,127 +1,88 @@
-import { test, expect } from '@playwright/test';
-import { login, testPassword1, testUser1Email, testWallboxDomain, testWallboxUID } from './common';
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { login, skipWithoutWallbox, testPassword1, testUser1Email, testWallboxUID } from './common';
 
-test('edit charger note', async ({page}) => {
+function chargerRow(page: Page) {
+  return page.getByRole('row', { name: testWallboxUID });
+}
+
+function noteEditButton(row: Locator) {
+  return row.locator('td.pe-0 button');
+}
+
+async function openNoteDialog(row: Locator) {
+  await noteEditButton(row).click();
+  const dialog = row.page().getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
+async function enterNote(dialog: Locator, note: string, button: 'Accept' | 'Decline' = 'Accept') {
+  await dialog.getByRole('textbox').fill(note);
+  await dialog.getByRole('button', { name: button }).click();
+  await expect(dialog).not.toBeVisible();
+}
+
+test.beforeEach(async ({ page }) => {
   test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
+  skipWithoutWallbox();
 
   await login(page, testUser1Email, testPassword1);
   await expect(page.locator('tbody')).toContainText(testWallboxUID);
+});
 
-  const row = page.getByRole('row', { name: testWallboxUID });
+test('edit charger note', async ({page}) => {
+  const row = chargerRow(page);
   await expect(row).toBeVisible();
+  await expect(noteEditButton(row)).toBeVisible();
 
-  const editButton = row.locator('td.pe-0 button');
-  await expect(editButton).toBeVisible();
-  await editButton.click();
-
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
+  const dialog = await openNoteDialog(row);
   await expect(dialog.getByRole('textbox')).toBeVisible();
 
   const newNote = 'Test integration note ' + Date.now();
-  await dialog.getByRole('textbox').fill(newNote);
-  await dialog.getByRole('button', { name: 'Accept' }).click();
-
-  await expect(dialog).not.toBeVisible();
+  await enterNote(dialog, newNote);
   await expect(row).toContainText(newNote);
 });
 
 test('edit charger note and cancel', async ({page}) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-
-  await login(page, testUser1Email, testPassword1);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-
-  const row = page.getByRole('row', { name: testWallboxUID });
-  const editButton = row.locator('td.pe-0 button');
-
-  await editButton.click();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
+  const row = chargerRow(page);
+  const dialog = await openNoteDialog(row);
 
   const cancelledNote = 'Cancelled note ' + Date.now();
-  await dialog.getByRole('textbox').fill(cancelledNote);
-  await dialog.getByRole('button', { name: 'Decline' }).click();
-
-  await expect(dialog).not.toBeVisible();
+  await enterNote(dialog, cancelledNote, 'Decline');
   await expect(row).not.toContainText(cancelledNote);
 });
 
 test('edit charger note modal pre-fills current note', async ({page}) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-
-  await login(page, testUser1Email, testPassword1);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-
-  const row = page.getByRole('row', { name: testWallboxUID });
-  const editButton = row.locator('td.pe-0 button');
-
-  await editButton.click();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
+  const row = chargerRow(page);
+  const dialog = await openNoteDialog(row);
   const knownNote = 'Known pre-fill note ' + Date.now();
-  await dialog.getByRole('textbox').fill(knownNote);
-  await dialog.getByRole('button', { name: 'Accept' }).click();
-  await expect(dialog).not.toBeVisible();
+  await enterNote(dialog, knownNote);
   await expect(row).toContainText(knownNote);
 
-  await editButton.click();
-  await expect(dialog).toBeVisible();
+  await openNoteDialog(row);
   await expect(dialog.getByRole('textbox')).toHaveValue(knownNote);
 });
 
 test('edit charger note persists after reload', async ({page}) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
-
-  await login(page, testUser1Email, testPassword1);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-
-  const row = page.getByRole('row', { name: testWallboxUID });
-  const editButton = row.locator('td.pe-0 button');
-
-  await editButton.click();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
+  const dialog = await openNoteDialog(chargerRow(page));
   const noteText = 'Persistence test note ' + Date.now();
-  await dialog.getByRole('textbox').fill(noteText);
-  await dialog.getByRole('button', { name: 'Accept' }).click();
-  await expect(dialog).not.toBeVisible();
+  await enterNote(dialog, noteText);
 
   await page.reload();
   await expect(page.locator('tbody')).toContainText(noteText);
 });
 
 test('clear charger note', async ({page}) => {
-  test.slow();
-  test.skip(!testWallboxDomain || !testWallboxUID, 'Requires TEST_WALLBOX_DOMAIN and TEST_WALLBOX_UID environment variables');
+  const row = chargerRow(page);
+  const dialog = await openNoteDialog(row);
+  await enterNote(dialog, 'Some note to clear');
 
-  await login(page, testUser1Email, testPassword1);
-  await expect(page.locator('tbody')).toContainText(testWallboxUID);
-
-  const row = page.getByRole('row', { name: testWallboxUID });
-  const editButton = row.locator('td.pe-0 button');
-
-  await editButton.click();
-  const dialog = page.getByRole('dialog');
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole('textbox').fill('Some note to clear');
-  await dialog.getByRole('button', { name: 'Accept' }).click();
-  await expect(dialog).not.toBeVisible();
-
-  await editButton.click();
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole('textbox').fill('');
-  await dialog.getByRole('button', { name: 'Accept' }).click();
-  await expect(dialog).not.toBeVisible();
+  await openNoteDialog(row);
+  await enterNote(dialog, '');
 
   await page.reload();
   await expect(page.locator('tbody')).toContainText(testWallboxUID);
 
-  await page.getByRole('row', { name: testWallboxUID }).locator('td.pe-0 button').click();
-  await expect(dialog).toBeVisible();
+  await openNoteDialog(row);
   await expect(dialog.getByRole('textbox')).toHaveValue('');
 });

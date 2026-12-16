@@ -3,10 +3,28 @@ import { Message, MessageType } from '../types';
 
 type Handler = (event: unknown) => void;
 
-describe('service worker', () => {
-    let handlers: Map<string, Handler>;
-    let cache: Map<string, string>;
+let handlers: Map<string, Handler>;
+let cache: Map<string, string>;
 
+function send(msg: Message) {
+    const postMessage = vi.fn();
+    handlers.get('message')!({ type: 'message', data: msg, source: { postMessage } });
+    return postMessage;
+}
+
+async function requestSecret(accountId?: string) {
+    const postMessage = send({ type: MessageType.RequestSecret, id: 'request', account_id: accountId, data: null });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalled());
+    return (postMessage.mock.calls[0][0] as Message).data;
+}
+
+function fetchEvent(url: string) {
+    const event = { type: 'fetch', request: new Request(url), respondWith: vi.fn() };
+    handlers.get('fetch')!(event);
+    return event;
+}
+
+describe('service worker', () => {
     beforeEach(async () => {
         vi.resetModules();
         handlers = new Map();
@@ -34,21 +52,9 @@ describe('service worker', () => {
         vi.unstubAllGlobals();
     });
 
-    async function send(msg: Message) {
-        const postMessage = vi.fn();
-        handlers.get('message')!({ type: 'message', data: msg, source: { postMessage } });
-        return postMessage;
-    }
-
-    async function requestSecret(accountId?: string) {
-        const postMessage = await send({ type: MessageType.RequestSecret, id: 'request', account_id: accountId, data: null });
-        await vi.waitFor(() => expect(postMessage).toHaveBeenCalled());
-        return (postMessage.mock.calls[0][0] as Message).data;
-    }
-
     it('keeps the secret of every account separate', async () => {
         for (const [accountId, secret] of [['first', 'first-key'], ['second', 'second-key'], [undefined, 'legacy-key']] as [string | undefined, string][]) {
-            const postMessage = await send({ type: MessageType.StoreSecret, id: `store-${accountId}`, account_id: accountId, data: secret });
+            const postMessage = send({ type: MessageType.StoreSecret, id: `store-${accountId}`, account_id: accountId, data: secret });
             await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith({
                 type: MessageType.StoreSecret, id: `store-${accountId}`, account_id: accountId, data: 'stored',
             }));
@@ -59,19 +65,13 @@ describe('service worker', () => {
         expect(await requestSecret()).toBe('legacy-key');
         expect(await requestSecret('unknown')).toBeNull();
 
-        await send({ type: MessageType.ClearSecret, account_id: 'first', data: null });
+        send({ type: MessageType.ClearSecret, account_id: 'first', data: null });
         await vi.waitFor(() => expect(cache.has('secret-key/first')).toBe(false));
         expect(await requestSecret('second')).toBe('second-key');
 
-        await send({ type: MessageType.ClearAllSecrets, data: null });
+        send({ type: MessageType.ClearAllSecrets, data: null });
         await vi.waitFor(() => expect(cache.size).toBe(0));
     });
-
-    function fetchEvent(url: string) {
-        const event = { type: 'fetch', request: new Request(url), respondWith: vi.fn() };
-        handlers.get('fetch')!(event);
-        return event;
-    }
 
     it('caches token refreshes per account', async () => {
         fetchEvent('https://host/api/accounts/first/auth/jwt_refresh');

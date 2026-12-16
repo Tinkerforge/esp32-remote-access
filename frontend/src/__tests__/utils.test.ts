@@ -10,8 +10,7 @@ const accountsMock = vi.hoisted(() => ({
   activeAccount: { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' } as { id: string, email: string, loginSalt: string } | null,
   accounts: { value: [] as { id: string, email: string, loginSalt: string, expired?: boolean }[] },
   stored: [] as { id: string, email: string, loginSalt: string }[],
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  listeners: [] as ((event: any) => void)[],
+  listeners: [] as ((event: AccountEvent) => void)[],
 }));
 
 vi.mock('../accounts', () => ({
@@ -22,12 +21,12 @@ vi.mock('../accounts', () => ({
   addAccount: vi.fn(),
   expireAccount: vi.fn(),
   loadAccounts: vi.fn(() => accountsMock.stored),
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  onAccountEvent: (listener: (event: any) => void) => accountsMock.listeners.push(listener),
+  onAccountEvent: (listener: (event: AccountEvent) => void) => accountsMock.listeners.push(listener),
   switchAccount: vi.fn(),
 }));
 
-import { addAccount, expireAccount, switchAccount } from '../accounts';
+import { addAccount, expireAccount, switchAccount, type AccountEvent } from '../accounts';
+import { Message, MessageType } from '../types';
 
 // We'll load the actual utils implementation (bypassing the broad mock in test-setup)
 let utils: typeof import('../utils');
@@ -37,12 +36,14 @@ beforeAll(async () => {
   vi.doUnmock('../utils');
   utils = await vi.importActual('../utils');
 });
-import { MessageType } from '../types';
 
-// Helper to create a mock service worker controller
+const accountOne = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
+const accountTwo = { id: 'account-2', email: 'two@example.com', loginSalt: 'salt' };
+
 let swListener: ((event: MessageEvent) => void) | undefined;
 
-function withServiceWorker(controller: Partial<ServiceWorker> & { postMessage: (msg: unknown) => void }) {
+function withServiceWorker(postMessage: (msg: Message) => void) {
+  const controller = { postMessage } as unknown as ServiceWorker;
   const addEventListener = vi.fn((type: string, cb: (event: MessageEvent) => void) => {
     if (type === 'message') {
       swListener = cb;
@@ -52,15 +53,8 @@ function withServiceWorker(controller: Partial<ServiceWorker> & { postMessage: (
     swListener = undefined;
   });
 
-  // Mock getRegistration to return an active service worker
-  // The active property should have the postMessage method
-  const getRegistration = vi.fn(async () => ({
-    active: controller as ServiceWorker,
-  }));
-
-  const ready = Promise.resolve({
-    active: controller as ServiceWorker,
-  } as ServiceWorkerRegistration);
+  const getRegistration = vi.fn(async () => ({ active: controller }));
+  const ready = Promise.resolve({ active: controller } as ServiceWorkerRegistration);
 
   Object.defineProperty(navigator, 'serviceWorker', {
     value: {
@@ -71,13 +65,44 @@ function withServiceWorker(controller: Partial<ServiceWorker> & { postMessage: (
     },
     configurable: true,
   });
-  return controller;
 }
 
-function triggerSWMessage(msg: unknown) {
-  if (swListener) {
-    swListener({ data: msg } as MessageEvent);
-  }
+function triggerSWMessage(msg: Message) {
+  swListener?.({ data: msg } as MessageEvent);
+}
+
+function serviceWorkerWithSecret(secret: string | null | undefined) {
+  const postMessage = vi.fn((msg: Message) => {
+    if (msg.type === MessageType.RequestSecret && secret !== undefined) {
+      triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, account_id: msg.account_id, data: secret });
+    }
+  });
+  withServiceWorker(postMessage);
+  return postMessage;
+}
+
+function stubClientMethod(client: object, method: 'GET' | 'POST', implementation: (path: string) => unknown = () => undefined) {
+  (client as Record<string, unknown>)[method] = vi.fn(implementation);
+}
+
+function refreshResponds(result: () => unknown) {
+  stubClientMethod(utils.fetchClient, 'GET', async (path) => {
+    if (path === '/auth/jwt_refresh') {
+      return result();
+    }
+    return { error: 'unexpected', response: { status: 500 } };
+  });
+}
+
+function emitAccountEvent(event: AccountEvent) {
+  accountsMock.listeners.forEach((listener) => listener(event));
+}
+
+function silenceConsole() {
+  return {
+    log: vi.spyOn(console, 'log').mockImplementation(() => {}),
+    error: vi.spyOn(console, 'error').mockImplementation(() => {}),
+  };
 }
 
 describe('utils', () => {
@@ -124,38 +149,32 @@ describe('utils', () => {
 
   describe('Service Worker secret key helpers', () => {
     it('stores the secret of an account in the service worker', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const postMessage = vi.fn((msg: any) => {
+      const postMessage = vi.fn((msg: Message) => {
         if (msg.type === MessageType.StoreSecret) {
           triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, account_id: msg.account_id, data: "stored" });
         }
       });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
       await utils.storeSecretKeyInServiceWorker('account-1', 'abc');
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.StoreSecret, id: expect.any(String), account_id: 'account-1', data: 'abc' });
     });
 
     it('rejects when the service worker fails to store the secret', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const postMessage = vi.fn((msg: any) => {
+      const postMessage = vi.fn((msg: Message) => {
         triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: "error: full" });
       });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
       await expect(utils.storeSecretKeyInServiceWorker('account-1', 'abc')).rejects.toMatch(/full/);
     });
 
     it('requests the secret of an account and ignores unrelated responses', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const postMessage = vi.fn((msg: any) => {
+      const postMessage = vi.fn((msg: Message) => {
         if (msg.type === MessageType.RequestSecret) {
           triggerSWMessage({ type: MessageType.RequestSecret, id: 'other-request', data: 'wrong' });
           triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, account_id: msg.account_id, data: 'encoded' });
         }
       });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
 
       const key = await utils.getSecretKeyFromServiceWorker('account-1');
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.RequestSecret, id: expect.any(String), account_id: 'account-1', data: null });
@@ -163,28 +182,24 @@ describe('utils', () => {
     });
 
     it('resolves with null when no secret is stored', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const postMessage = vi.fn((msg: any) => {
+      const postMessage = vi.fn((msg: Message) => {
         triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, data: null });
       });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
 
       expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
     });
 
     it('clears the secret of an account via service worker', async () => {
       const postMessage = vi.fn();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
       await utils.clearSecretKeyFromServiceWorker('account-1');
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: 'account-1', data: null });
     });
 
     it('clears all secrets via service worker', async () => {
       const postMessage = vi.fn();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
+      withServiceWorker(postMessage);
       await utils.clearAllSecretKeysFromServiceWorker();
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearAllSecrets, data: null });
     });
@@ -193,7 +208,7 @@ describe('utils', () => {
   describe('resetSecret', () => {
     it('nulls secret and pub_key without touching the stored key', async () => {
       const postMessage = vi.fn();
-      withServiceWorker({ postMessage });
+      withServiceWorker(postMessage);
       utils.resetSecret();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       expect((utils as any).secret).toBeNull();
@@ -207,32 +222,9 @@ describe('utils', () => {
   describe('refresh_access_token', () => {
     let logoutSpy: ReturnType<typeof vi.fn>;
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    function serviceWorkerWithSecret(secret: string | null | undefined) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const postMessage = vi.fn((msg: any) => {
-        if (msg.type === MessageType.RequestSecret && secret !== undefined) {
-          triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, account_id: msg.account_id, data: secret });
-        }
-      });
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      withServiceWorker({ postMessage } as any);
-      return postMessage;
-    }
-
-    function refreshResponds(result: () => unknown) {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.fetchClient as any).GET = vi.fn(async (path: string) => {
-        if (path === '/auth/jwt_refresh') {
-          return result();
-        }
-        return { error: 'unexpected', response: { status: 500 } };
-      });
-    }
-
     beforeEach(async () => {
       window.history.replaceState(null, '', '/');
-      accountsMock.activeAccount = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
+      accountsMock.activeAccount = accountOne;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (navigator as any).locks = {
         request: vi.fn((_name: string, cb: () => Promise<unknown>) => cb()),
@@ -274,10 +266,7 @@ describe('utils', () => {
 
     it('marks the account as expired and leaves it on refresh failure', async () => {
       const postMessage = serviceWorkerWithSecret(undefined);
-      accountsMock.accounts.value = [
-        { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' },
-        { id: 'account-2', email: 'two@example.com', loginSalt: 'salt' },
-      ];
+      accountsMock.accounts.value = [accountOne, accountTwo];
       refreshResponds(() => ({ error: 'unauthorized', response: { status: 401 } }));
 
       await utils.refresh_access_token();
@@ -288,10 +277,7 @@ describe('utils', () => {
 
     it('shows the login page on refresh failure when no other account is usable', async () => {
       serviceWorkerWithSecret(undefined);
-      accountsMock.accounts.value = [
-        { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' },
-        { id: 'account-2', email: 'two@example.com', loginSalt: 'salt', expired: true },
-      ];
+      accountsMock.accounts.value = [accountOne, { ...accountTwo, expired: true }];
       utils.loggedIn.value = utils.AppState.Loading;
       refreshResponds(() => ({ error: 'unauthorized', response: { status: 401 } }));
 
@@ -310,8 +296,7 @@ describe('utils', () => {
     });
 
     it('catch block logs error and keeps the user logged in when the secret exists', async () => {
-      const consoleLogSpy = vi.spyOn(console, 'log').mockImplementation(() => { /* no-op */ });
-      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => { /* no-op */ });
+      const consoleSpy = silenceConsole();
       serviceWorkerWithSecret('test-secret');
       const testError = new Error('Network timeout');
       refreshResponds(() => { throw testError; });
@@ -319,14 +304,13 @@ describe('utils', () => {
 
       await utils.refresh_access_token();
 
-      expect(consoleLogSpy).toHaveBeenCalledWith('Failed to refresh access token:', testError);
-      expect(consoleErrorSpy).toHaveBeenCalledWith(testError);
+      expect(consoleSpy.log).toHaveBeenCalledWith('Failed to refresh access token:', testError);
+      expect(consoleSpy.error).toHaveBeenCalledWith(testError);
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
     });
 
     it.each([[''], [null]])('catch block calls logout when the secret is %j', async (secret) => {
-      vi.spyOn(console, 'log').mockImplementation(() => { /* no-op */ });
-      vi.spyOn(console, 'error').mockImplementation(() => { /* no-op */ });
+      silenceConsole();
       serviceWorkerWithSecret(secret);
       refreshResponds(() => { throw new Error('Network timeout'); });
 
@@ -336,8 +320,7 @@ describe('utils', () => {
 
     it('catch block calls logout when getSecretKeyFromServiceWorker times out', async () => {
       vi.useFakeTimers();
-      vi.spyOn(console, 'log').mockImplementation(() => { /* no-op */ });
-      vi.spyOn(console, 'error').mockImplementation(() => { /* no-op */ });
+      silenceConsole();
       serviceWorkerWithSecret(undefined);
       refreshResponds(() => { throw new Error('Network timeout'); });
 
@@ -356,17 +339,15 @@ describe('utils', () => {
       });
 
       it('moves the legacy session and secret to a new account', async () => {
-        const postMessage = vi.fn(async (msg: { type: MessageType, id?: string, account_id?: string }) => {
+        const postMessage = vi.fn(async (msg: Message) => {
           if (msg.type === MessageType.RequestSecret) {
             triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, data: msg.account_id ? null : 'legacy-key' });
           } else if (msg.type === MessageType.StoreSecret) {
             triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: 'stored' });
           }
         });
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        withServiceWorker({ postMessage } as any);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn(async () => ({ data: { id: 'migrated-id' }, response: { status: 200 } }));
+        withServiceWorker(postMessage);
+        stubClientMethod(utils.publicClient, 'POST', async () => ({ data: { id: 'migrated-id' }, response: { status: 200 } }));
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
           new Response(JSON.stringify({ id: 'migrated-id', email: 'legacy@example.com', name: 'n', has_old_charger: false }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
         const NodeRequest = globalThis.Request;
@@ -390,8 +371,7 @@ describe('utils', () => {
 
       it('drops a legacy session that is no longer valid', async () => {
         const postMessage = serviceWorkerWithSecret('legacy-key');
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn(async () => ({ error: 'expired', response: { status: 401 } }));
+        stubClientMethod(utils.publicClient, 'POST', async () => ({ error: 'expired', response: { status: 401 } }));
 
         await utils.refresh_access_token();
 
@@ -403,8 +383,7 @@ describe('utils', () => {
 
       it('drops a legacy session without a stored key before consuming it', async () => {
         const postMessage = serviceWorkerWithSecret(null);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn();
+        stubClientMethod(utils.publicClient, 'POST');
 
         await utils.refresh_access_token();
 
@@ -417,8 +396,7 @@ describe('utils', () => {
       it('keeps the legacy session when the service worker does not answer', async () => {
         vi.useFakeTimers();
         const postMessage = serviceWorkerWithSecret(undefined);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn();
+        stubClientMethod(utils.publicClient, 'POST');
 
         const refreshPromise = utils.refresh_access_token();
         await vi.advanceTimersByTimeAsync(5000);
@@ -433,8 +411,7 @@ describe('utils', () => {
 
       it('uses an account migrated by another tab', async () => {
         accountsMock.stored = [{ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' }];
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn();
+        stubClientMethod(utils.publicClient, 'POST');
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (navigator as any).locks.request = vi.fn((_name: string, cb: () => Promise<unknown>) => {
           window.localStorage.removeItem('loginSalt');
@@ -450,8 +427,7 @@ describe('utils', () => {
       it('migrates the legacy session when all stored accounts expired', async () => {
         accountsMock.stored = [{ id: 'expired-id', email: 'old@example.com', loginSalt: 'salt', expired: true } as never];
         serviceWorkerWithSecret('legacy-key');
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (utils.publicClient as any).POST = vi.fn(async () => ({ error: 'expired', response: { status: 401 } }));
+        stubClientMethod(utils.publicClient, 'POST', async () => ({ error: 'expired', response: { status: 401 } }));
 
         await utils.refresh_access_token();
 
@@ -465,8 +441,7 @@ describe('utils', () => {
   describe('get_salt & get_salt_for_user', () => {
     it('retrieves a new salt successfully', async () => {
       const sample = [1,2,3];
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.publicClient as any).GET = vi.fn(async (path: string) => {
+      stubClientMethod(utils.publicClient, 'GET', async (path) => {
         if (path === '/auth/generate_salt') {
           return { data: sample, response: { status: 200, text: () => Promise.resolve('ok') } };
         }
@@ -477,15 +452,13 @@ describe('utils', () => {
     });
 
     it('throws on failed salt retrieval', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.publicClient as any).GET = vi.fn(async () => ({ data: null, response: { status: 500, text: () => Promise.resolve('err') } }));
+      stubClientMethod(utils.publicClient, 'GET', async () => ({ data: null, response: { status: 500, text: () => Promise.resolve('err') } }));
       await expect(utils.get_salt()).rejects.toMatch(/Failed to get new salt/);
     });
 
     it('retrieves login salt for user', async () => {
       const sample = [9,8];
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.publicClient as any).GET = vi.fn(async (path: string) => {
+      stubClientMethod(utils.publicClient, 'GET', async (path) => {
         if (path === '/auth/get_login_salt') {
           return { data: sample, error: null };
         }
@@ -496,8 +469,7 @@ describe('utils', () => {
     });
 
     it('throws if login salt fetch fails', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.publicClient as any).GET = vi.fn(async () => ({ data: null, error: 'boom' }));
+      stubClientMethod(utils.publicClient, 'GET', async () => ({ data: null, error: 'boom' }));
       await expect(utils.get_salt_for_user('x@y.z')).rejects.toMatch(/Failed to get login_salt/);
     });
   });
@@ -511,8 +483,7 @@ describe('utils', () => {
 
   describe('get_decrypted_secret', () => {
     it('returns early with alert when backend error (smoke path)', async () => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (utils.fetchClient as any).GET = vi.fn(async () => ({ data: null, error: 'err', response: { status: 500 } }));
+      stubClientMethod(utils.fetchClient, 'GET', async () => ({ data: null, error: 'err', response: { status: 500 } }));
       // We just ensure it does not throw
       await utils.get_decrypted_secret();
     });
@@ -523,47 +494,44 @@ describe('utils', () => {
       vi.mocked(reloadPage).mockClear();
     });
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const emit = (event: any) => accountsMock.listeners.forEach((listener) => listener(event));
-
     it('shows the login page when all accounts were logged out in another tab', () => {
       utils.loggedIn.value = utils.AppState.LoggedIn;
-      emit({ type: 'logout-all' });
+      emitAccountEvent({ type: 'logout-all' });
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedOut);
     });
 
     it('leaves the active account when it was removed in another tab', () => {
-      accountsMock.activeAccount = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
-      accountsMock.accounts.value = [{ id: 'account-2', email: 'two@example.com', loginSalt: 'salt' }];
-      emit({ type: 'account-removed', accountId: 'account-1' });
+      accountsMock.activeAccount = accountOne;
+      accountsMock.accounts.value = [accountTwo];
+      emitAccountEvent({ type: 'account-removed', accountId: 'account-1' });
       expect(switchAccount).toHaveBeenCalledWith('account-2');
     });
 
     it('ignores the removal of other accounts', () => {
-      accountsMock.activeAccount = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
+      accountsMock.activeAccount = accountOne;
       utils.loggedIn.value = utils.AppState.LoggedIn;
-      emit({ type: 'account-removed', accountId: 'account-2' });
+      emitAccountEvent({ type: 'account-removed', accountId: 'account-2' });
       expect(switchAccount).not.toHaveBeenCalled();
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
     });
 
     it('reloads a logged out tab when an account was added', () => {
       accountsMock.activeAccount = null;
-      emit({ type: 'account-added', accountId: 'account-1' });
+      emitAccountEvent({ type: 'account-added', accountId: 'account-1' });
       expect(reloadPage).toHaveBeenCalled();
     });
 
     it('keeps a logged in tab when an account was added', () => {
-      accountsMock.activeAccount = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
+      accountsMock.activeAccount = accountOne;
       utils.loggedIn.value = utils.AppState.LoggedIn;
-      emit({ type: 'account-added', accountId: 'account-2' });
+      emitAccountEvent({ type: 'account-added', accountId: 'account-2' });
       expect(reloadPage).not.toHaveBeenCalled();
     });
 
     it('reloads a tab that was logged out after loading when an account was added', () => {
-      accountsMock.activeAccount = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
+      accountsMock.activeAccount = accountOne;
       utils.loggedIn.value = utils.AppState.LoggedOut;
-      emit({ type: 'account-added', accountId: 'account-1' });
+      emitAccountEvent({ type: 'account-added', accountId: 'account-1' });
       expect(reloadPage).toHaveBeenCalled();
     });
 

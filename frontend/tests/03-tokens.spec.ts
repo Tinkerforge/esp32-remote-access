@@ -1,12 +1,20 @@
-import { test, expect } from '@playwright/test';
-import { login, testPassword1, testUser1Email } from './common';
-import { createToken, deleteToken, expectVisibleTokenOrder, testOrigin } from './token_helpers';
+import { test, expect, type Page } from '@playwright/test';
+import { login, testOrigin, testPassword1, testUser1Email } from './common';
+import {
+  createToken, deleteToken, expectVisibleTokenOrder, openTokenPage, submitTokenCreation, tokenItem, tokenNames,
+} from './token_helpers';
+
+async function findNewAutoNamedToken(page: Page, existingNames: string[]) {
+  const names = await tokenNames(page);
+  return names.find((name) => /^Token-\d+$/.test(name) && !existingNames.includes(name)) ?? '';
+}
+
+test.beforeEach(async ({ page }) => {
+  await login(page, testUser1Email, testPassword1);
+  await openTokenPage(page);
+});
 
 test('token management', async ({ page }) => {
-  await login(page, testUser1Email, testPassword1);
-
-  await page.getByRole('link', { name: 'Token' }).click();
-
   const suffix = Date.now();
   const firstName = `Test Token 1 ${suffix}`;
   const secondName = `Test Token 2 ${suffix}`;
@@ -27,9 +35,6 @@ test('token management', async ({ page }) => {
 });
 
 test('token search filters existing tokens and shows empty search state', async ({ page }) => {
-  await login(page, testUser1Email, testPassword1);
-  await page.getByRole('link', { name: 'Token' }).click();
-
   const suffix = Date.now();
   const matchingName = `Search Alpha ${suffix}`;
   const otherName = `Search Beta ${suffix}`;
@@ -41,15 +46,15 @@ test('token search filters existing tokens and shows empty search state', async 
     const searchInput = page.getByRole('searchbox', { name: 'Search tokens' });
 
     await searchInput.fill(matchingName);
-    await expect(page.locator('.token-item', { hasText: matchingName })).toBeVisible();
-    await expect(page.locator('.token-item', { hasText: otherName })).not.toBeVisible();
+    await expect(tokenItem(page, matchingName)).toBeVisible();
+    await expect(tokenItem(page, otherName)).not.toBeVisible();
 
     await searchInput.fill('definitely-no-token-for-this-query');
     await expect(page.getByText('No tokens match your search.')).toBeVisible();
 
     await searchInput.fill('');
-    await expect(page.locator('.token-item', { hasText: matchingName })).toBeVisible();
-    await expect(page.locator('.token-item', { hasText: otherName })).toBeVisible();
+    await expect(tokenItem(page, matchingName)).toBeVisible();
+    await expect(tokenItem(page, otherName)).toBeVisible();
   } finally {
     await deleteToken(page, matchingName);
     await deleteToken(page, otherName);
@@ -57,9 +62,6 @@ test('token search filters existing tokens and shows empty search state', async 
 });
 
 test('token sorting supports name and creation-date ordering', async ({ page }) => {
-  await login(page, testUser1Email, testPassword1);
-  await page.getByRole('link', { name: 'Token' }).click();
-
   const suffix = Date.now();
   const alphaName = `AAA Sort ${suffix}`;
   const zuluName = `ZZZ Sort ${suffix}`;
@@ -89,28 +91,16 @@ test('token sorting supports name and creation-date ordering', async ({ page }) 
 });
 
 test('creating an unnamed reusable token auto-names it and updates status text', async ({ page }) => {
-  await login(page, testUser1Email, testPassword1);
-  await page.getByRole('link', { name: 'Token' }).click();
-
-  const existingAutoNames = (await page.locator('.token-item h6').allTextContents()).map((name) => name.trim());
+  const existingAutoNames = await tokenNames(page);
   await page.locator('#useOnce').click();
   await expect(page.getByText('This token can be used multiple times until manually deleted')).toBeVisible();
 
-  const createResponse = page.waitForResponse((response) =>
-    response.url().includes('/user/create_authorization_token') &&
-    response.request().method() === 'POST'
-  );
-  await page.getByRole('button', { name: 'Create token' }).click();
-  expect((await createResponse).status()).toBe(201);
+  await submitTokenCreation(page);
 
-  const getCreatedName = async () => {
-    const names = (await page.locator('.token-item h6').allTextContents()).map((name) => name.trim());
-    return names.find((name) => /^Token-\d+$/.test(name) && !existingAutoNames.includes(name)) ?? '';
-  };
-  await expect.poll(getCreatedName, { timeout: 5_000 }).toMatch(/^Token-\d+$/);
+  await expect.poll(() => findNewAutoNamedToken(page, existingAutoNames), { timeout: 5_000 }).toMatch(/^Token-\d+$/);
 
-  const createdName = await getCreatedName();
-  const createdToken = page.locator('.token-item', { hasText: createdName });
+  const createdName = await findNewAutoNamedToken(page, existingAutoNames);
+  const createdToken = tokenItem(page, createdName);
   await expect(createdToken).toBeVisible();
   await expect(createdToken.getByRole('button', { name: 'Reusable' })).toBeVisible();
 
@@ -119,15 +109,13 @@ test('creating an unnamed reusable token auto-names it and updates status text',
 
 test('copies a generated token to the clipboard', async ({ page, context }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: testOrigin() });
-  await login(page, testUser1Email, testPassword1);
-  await page.getByRole('link', { name: 'Token' }).click();
 
   const tokenName = `Clipboard Token ${Date.now()}`;
-  const tokenItem = await createToken(page, tokenName);
-  const tokenValue = await tokenItem.getByRole('textbox').inputValue();
+  const item = await createToken(page, tokenName);
+  const tokenValue = await item.getByRole('textbox').inputValue();
 
   try {
-    await tokenItem.getByRole('button', { name: 'Copy' }).click();
+    await item.getByRole('button', { name: 'Copy' }).click();
     await expect(page.getByText('Token copied to clipboard')).toBeVisible();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(tokenValue);
   } finally {

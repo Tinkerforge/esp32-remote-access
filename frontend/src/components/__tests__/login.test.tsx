@@ -17,6 +17,13 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+function fillAndSubmit(email = 'user@example.com', password = 'ValidPass123!') {
+  render(<Login />);
+  fireEvent.change(screen.getByRole('textbox', { name: 'email' }), { target: { value: email } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'password' }), { target: { value: password } });
+  fireEvent.click(screen.getByRole('button', { name: 'login' }));
+}
+
 describe('Login Component', () => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let mockUtils: any;
@@ -42,15 +49,6 @@ describe('Login Component', () => {
     };
     mockUtils.createAccountClient.mockReturnValue(accountClient);
   });
-
-  function fillAndSubmit(email = 'user@example.com', password = 'ValidPass123!') {
-    render(<Login />);
-    const emailInput = screen.getByRole('textbox', { name: 'email' });
-    const passwordInput = screen.getByRole('textbox', { name: 'password' });
-    fireEvent.change(emailInput, { target: { value: email } });
-    fireEvent.change(passwordInput, { target: { value: password } });
-    fireEvent.click(screen.getByRole('button', { name: 'login' }));
-  }
 
   it('renders form fields', () => {
     render(<Login />);
