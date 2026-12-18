@@ -144,67 +144,69 @@ pub async fn allow_user(
     // Discovery flushes queued commands without this lock, so withdraw a
     // queued RemoveUser before the grant can commit.
     let cancelled = cancel_user_removal(&bridge_state, cid, allowed_uuid).await;
-    let granted = conn.transaction::<_, Error, _>(async |conn| {
-        use db_connector::schema::allowed_users::dsl::*;
-        use db_connector::schema::wg_keys::dsl as wg_keys;
+    let granted = conn
+        .transaction::<_, Error, _>(async |conn| {
+            use db_connector::schema::allowed_users::dsl::*;
+            use db_connector::schema::wg_keys::dsl as wg_keys;
 
-        let user = lock_user(conn, allowed_uuid).await?;
-        if let Some(key) = &login_key {
-            if user.login_key != *key {
-                return Err(Error::WrongCredentials);
+            let user = lock_user(conn, allowed_uuid).await?;
+            if let Some(key) = &login_key {
+                if user.login_key != *key {
+                    return Err(Error::WrongCredentials);
+                }
             }
-        }
-        if let UserAuth::AuthToken(token) = &allow_user.user_auth {
-            consume_auth_token(conn, token, allowed_uuid).await?;
-        }
+            if let UserAuth::AuthToken(token) = &allow_user.user_auth {
+                consume_auth_token(conn, token, allowed_uuid).await?;
+            }
 
-        let charger = lock_charger(conn, cid).await.map_err(|err| match err {
-            Error::ChargerDoesNotExist => Error::WrongCredentials,
-            err => err,
-        })?;
-        if charger.password != device.password {
-            return Err(Error::Unauthorized);
-        }
+            let charger = lock_charger(conn, cid).await.map_err(|err| match err {
+                Error::ChargerDoesNotExist => Error::WrongCredentials,
+                err => err,
+            })?;
+            if charger.password != device.password {
+                return Err(Error::Unauthorized);
+            }
 
-        let previous_added_at = allowed_users
-            .filter(user_id.eq(allowed_uuid))
-            .filter(charger_id.eq(cid))
-            .select(added_at)
-            .first::<Option<chrono::NaiveDateTime>>(conn)
-            .await
-            .optional()?;
-        diesel::delete(
-            allowed_users
+            let previous_added_at = allowed_users
                 .filter(user_id.eq(allowed_uuid))
-                .filter(charger_id.eq(cid)),
-        )
-        .execute(conn)
-        .await?;
-        diesel::delete(
-            wg_keys::wg_keys
-                .filter(wg_keys::user_id.eq(allowed_uuid))
-                .filter(wg_keys::charger_id.eq(cid)),
-        )
-        .execute(conn)
-        .await?;
-
-        let u = AllowedUser {
-            id: uuid::Uuid::new_v4(),
-            user_id: allowed_uuid,
-            charger_id: cid,
-            charger_uid: charger.uid,
-            valid: true,
-            name: Some(allow_user.charger_name.clone()),
-            note: Some(allow_user.note.clone()),
-            added_at: previous_added_at.unwrap_or_else(|| Some(chrono::Utc::now().naive_utc())),
-        };
-        diesel::insert_into(allowed_users)
-            .values(u)
+                .filter(charger_id.eq(cid))
+                .select(added_at)
+                .first::<Option<chrono::NaiveDateTime>>(conn)
+                .await
+                .optional()?;
+            diesel::delete(
+                allowed_users
+                    .filter(user_id.eq(allowed_uuid))
+                    .filter(charger_id.eq(cid)),
+            )
+            .execute(conn)
+            .await?;
+            diesel::delete(
+                wg_keys::wg_keys
+                    .filter(wg_keys::user_id.eq(allowed_uuid))
+                    .filter(wg_keys::charger_id.eq(cid)),
+            )
             .execute(conn)
             .await?;
 
-        add_wg_keys(conn, cid, allowed_uuid, &allow_user.wg_keys).await
-    }).await;
+            let u = AllowedUser {
+                id: uuid::Uuid::new_v4(),
+                user_id: allowed_uuid,
+                charger_id: cid,
+                charger_uid: charger.uid,
+                valid: true,
+                name: Some(allow_user.charger_name.clone()),
+                note: Some(allow_user.note.clone()),
+                added_at: previous_added_at.unwrap_or_else(|| Some(chrono::Utc::now().naive_utc())),
+            };
+            diesel::insert_into(allowed_users)
+                .values(u)
+                .execute(conn)
+                .await?;
+
+            add_wg_keys(conn, cid, allowed_uuid, &allow_user.wg_keys).await
+        })
+        .await;
     drop(conn);
 
     if granted.is_err() && cancelled {
