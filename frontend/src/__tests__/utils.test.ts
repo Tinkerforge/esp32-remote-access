@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vitest';
 import { reloadPage } from '../navigation';
 // Mock argon2-browser early to avoid wasm loading in test environment
 vi.mock('argon2-browser', () => ({
@@ -42,7 +42,7 @@ const accountTwo = { id: 'account-2', email: 'two@example.com', loginSalt: 'salt
 
 let swListener: ((event: MessageEvent) => void) | undefined;
 
-function withServiceWorker(postMessage: (msg: Message) => void) {
+function withServiceWorker(postMessage: (msg: Message) => void, registration: Partial<ServiceWorkerRegistration> = {}) {
   const controller = { postMessage } as unknown as ServiceWorker;
   const addEventListener = vi.fn((type: string, cb: (event: MessageEvent) => void) => {
     if (type === 'message') {
@@ -54,7 +54,7 @@ function withServiceWorker(postMessage: (msg: Message) => void) {
   });
 
   const getRegistration = vi.fn(async () => ({ active: controller }));
-  const ready = Promise.resolve({ active: controller } as ServiceWorkerRegistration);
+  const ready = Promise.resolve({ active: controller, update: vi.fn(async () => undefined), ...registration } as ServiceWorkerRegistration);
 
   Object.defineProperty(navigator, 'serviceWorker', {
     value: {
@@ -338,16 +338,21 @@ describe('utils', () => {
         window.localStorage.setItem('loginSalt', 'legacy-salt');
       });
 
-      it('moves the legacy session and secret to a new account', async () => {
-        const postMessage = vi.fn(async (msg: Message) => {
+      afterEach(() => {
+        vi.unstubAllGlobals();
+      });
+
+      function migratingWorker(storeResult = 'stored') {
+        return vi.fn(async (msg: Message) => {
           if (msg.type === MessageType.RequestSecret) {
             triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, data: msg.account_id ? null : 'legacy-key' });
           } else if (msg.type === MessageType.StoreSecret) {
-            triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: 'stored' });
+            triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: storeResult });
           }
         });
-        withServiceWorker(postMessage);
-        stubClientMethod(utils.publicClient, 'POST', async () => ({ data: { id: 'migrated-id' }, response: { status: 200 } }));
+      }
+
+      function respondToUserMe() {
         const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
           new Response(JSON.stringify({ id: 'migrated-id', email: 'legacy@example.com', name: 'n', has_old_charger: false }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
         const NodeRequest = globalThis.Request;
@@ -356,9 +361,20 @@ describe('utils', () => {
             super(typeof input === 'string' ? new URL(input, window.location.origin) : input, init);
           }
         });
+        return fetchSpy;
+      }
+
+      function migrationResponds() {
+        stubClientMethod(utils.publicClient, 'POST', async () => ({ data: { id: 'migrated-id' }, response: { status: 200 } }));
+      }
+
+      it('moves the legacy session and secret to a new account', async () => {
+        const postMessage = migratingWorker();
+        withServiceWorker(postMessage);
+        migrationResponds();
+        const fetchSpy = respondToUserMe();
 
         await utils.refresh_access_token();
-        vi.unstubAllGlobals();
 
         expect(utils.publicClient.POST).toHaveBeenCalledWith('/auth/migrate_session', { credentials: 'same-origin' });
         expect((fetchSpy.mock.calls[0][0] as Request).url).toContain('/api/accounts/migrated-id/user/me');
@@ -366,6 +382,72 @@ describe('utils', () => {
         expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: undefined, data: null });
         expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
         expect(window.localStorage.getItem('loginSalt')).toBeNull();
+        expect(window.localStorage.getItem('migratedLegacyAccount')).toBeNull();
+        expect(switchAccount).toHaveBeenCalledWith('migrated-id', '/');
+      });
+
+      it('waits for the updated service worker before migrating', async () => {
+        const outdatedWorker = vi.fn((msg: Message) => {
+          if (msg.type === MessageType.RequestSecret) {
+            triggerSWMessage({ type: MessageType.RequestSecret, data: 'legacy-key' });
+          }
+        });
+        const currentWorker = migratingWorker();
+        const installing = {
+          state: 'installing',
+          onStateChange: undefined as (() => void) | undefined,
+          addEventListener(_type: string, listener: () => void) { this.onStateChange = listener; },
+          removeEventListener: vi.fn(),
+        };
+        const update = vi.fn(async () => {
+          setTimeout(async () => {
+            const registration = await navigator.serviceWorker.ready as { active: unknown };
+            registration.active = { postMessage: currentWorker };
+            installing.state = 'activated';
+            installing.onStateChange?.();
+          });
+        });
+        withServiceWorker(outdatedWorker, { installing: installing as unknown as ServiceWorker, update: update as unknown as ServiceWorkerRegistration['update'] });
+        migrationResponds();
+        respondToUserMe();
+
+        await utils.refresh_access_token();
+
+        expect(update).toHaveBeenCalled();
+        expect(outdatedWorker).not.toHaveBeenCalled();
+        expect(currentWorker).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', data: 'legacy-key' }));
+        expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
+        expect(switchAccount).toHaveBeenCalledWith('migrated-id', '/');
+      });
+
+      it('keeps a migrated session when storing the key fails', async () => {
+        silenceConsole();
+        const postMessage = migratingWorker('error: full');
+        withServiceWorker(postMessage);
+        migrationResponds();
+        respondToUserMe();
+
+        await utils.refresh_access_token();
+
+        expect(window.localStorage.getItem('migratedLegacyAccount')).toBe('migrated-id');
+        expect(window.localStorage.getItem('loginSalt')).toBe('legacy-salt');
+        expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ClearSecret }));
+        expect(addAccount).not.toHaveBeenCalled();
+      });
+
+      it('finishes a migration that the server already completed', async () => {
+        window.localStorage.setItem('migratedLegacyAccount', 'migrated-id');
+        const postMessage = migratingWorker();
+        withServiceWorker(postMessage);
+        stubClientMethod(utils.publicClient, 'POST');
+        respondToUserMe();
+
+        await utils.refresh_access_token();
+
+        expect(utils.publicClient.POST).not.toHaveBeenCalled();
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', data: 'legacy-key' }));
+        expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
+        expect(window.localStorage.getItem('migratedLegacyAccount')).toBeNull();
         expect(switchAccount).toHaveBeenCalledWith('migrated-id', '/');
       });
 

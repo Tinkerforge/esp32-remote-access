@@ -143,11 +143,42 @@ export function leaveAccount() {
 }
 
 const LEGACY_LOGIN_SALT_KEY = "loginSalt";
+// Set once the server migrated the session, so the migration can be finished after a failure.
+const MIGRATED_ACCOUNT_KEY = "migratedLegacyAccount";
+const SERVICE_WORKER_UPDATE_TIMEOUT = 10000;
 
 // Remove the session data from before multi-account support.
 export async function clearLegacySession() {
     localStorage.removeItem(LEGACY_LOGIN_SALT_KEY);
+    localStorage.removeItem(MIGRATED_ACCOUNT_KEY);
     await clearSecretKeyFromServiceWorker();
+}
+
+// After a server upgrade the page can be newer than the active service worker, which
+// does not understand the messages of this page. Wait until the newest worker is active.
+async function activateServiceWorkerUpdate() {
+    const registration = await navigator.serviceWorker.ready;
+    await registration.update();
+    const worker = registration.installing ?? registration.waiting;
+    if (!worker) {
+        return;
+    }
+
+    await new Promise<void>((resolve) => {
+        const done = () => {
+            clearTimeout(timeout);
+            worker.removeEventListener("statechange", check);
+            resolve();
+        };
+        const check = () => {
+            if (worker.state === "activated" || worker.state === "redundant") {
+                done();
+            }
+        };
+        const timeout = setTimeout(done, SERVICE_WORKER_UPDATE_TIMEOUT);
+        worker.addEventListener("statechange", check);
+        check();
+    });
 }
 
 // Convert a session from before multi-account support into an account.
@@ -166,8 +197,9 @@ async function migrateLegacySession(): Promise<boolean> {
             return;
         }
 
-        // Read the key before consuming the session. An outdated service worker does not answer
-        // and the migration is retried on the next load.
+        // Read the key before consuming the session. If the service worker still does not
+        // answer, the migration is retried on the next load.
+        await activateServiceWorkerUpdate().catch((e: unknown) => console.warn("Failed to update service worker:", e));
         const secretKey = await getSecretKeyFromServiceWorker().catch(() => undefined);
         if (secretKey === undefined) {
             return;
@@ -177,19 +209,24 @@ async function migrateLegacySession(): Promise<boolean> {
             return;
         }
 
-        const {data, response} = await publicClient.POST("/auth/migrate_session", {credentials: "same-origin"});
-        if (!data) {
-            if (response.status === 401) {
-                await clearLegacySession();
+        let accountId = localStorage.getItem(MIGRATED_ACCOUNT_KEY);
+        if (!accountId) {
+            const {data, response} = await publicClient.POST("/auth/migrate_session", {credentials: "same-origin"});
+            if (!data) {
+                if (response.status === 401) {
+                    await clearLegacySession();
+                }
+                return;
             }
-            return;
+            accountId = data.id;
+            localStorage.setItem(MIGRATED_ACCOUNT_KEY, accountId);
         }
 
-        const {data: user} = await createAccountClient(data.id).GET("/user/me", {credentials: "same-origin"});
-        await storeSecretKeyInServiceWorker(data.id, secretKey);
-        addAccount({id: data.id, email: user?.email ?? "", loginSalt});
+        const {data: user} = await createAccountClient(accountId).GET("/user/me", {credentials: "same-origin"});
+        await storeSecretKeyInServiceWorker(accountId, secretKey);
+        addAccount({id: accountId, email: user?.email ?? "", loginSalt});
         await clearLegacySession();
-        migratedAccount = data.id;
+        migratedAccount = accountId;
     });
 
     if (migratedAccount) {
