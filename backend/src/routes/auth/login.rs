@@ -292,8 +292,11 @@ pub async fn create_refresh_token(
             let user = lock_user(conn, user_id).await?;
             match check {
                 SessionCheck::Login { login_key } => {
-                    if user.login_key != login_key || !user.email_verified {
+                    if user.login_key != login_key {
                         return Err(Error::WrongCredentials);
+                    }
+                    if !user.email_verified {
+                        return Err(Error::NotVerified);
                     }
                 }
                 SessionCheck::Rotate(old_token) => {
