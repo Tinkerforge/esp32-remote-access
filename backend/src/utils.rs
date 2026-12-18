@@ -533,7 +533,7 @@ pub(crate) async fn notify_state_change_locked(
     charger_id: uuid::Uuid,
     state: &web::Data<AppState>,
     bridge_state: &web::Data<BridgeState<'_>>,
-    _ordering: &crate::routes::charger::get_devices::ChargerUpdatesGuard<'_>,
+    _ordering: &crate::routes::charger::get_devices::ChargerUpdatesGuard,
 ) {
     use crate::routes::charger::get_devices::{
         ChargerStatus as Cs, GetChargerSchema, StateUpdateMessage,

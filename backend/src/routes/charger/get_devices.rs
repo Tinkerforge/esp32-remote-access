@@ -27,6 +27,7 @@ use diesel_async::RunQueryDsl as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use utoipa::ToSchema;
@@ -67,38 +68,42 @@ pub enum StateUpdateMessage {
     GroupingsChanged,
 }
 
-pub(crate) type ChargerUpdatesGuard<'a> = futures_util::lock::MutexGuard<'a, ()>;
+/// Held while reading and sending updates for one charger.
+pub(crate) struct ChargerUpdatesGuard {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
 
 /// Each tab has its own bounded queue. Updates are queued before fetching the
 /// initial list, and only the WebSocket task writes frames, so the list always
 /// arrives first. A slow client is disconnected and reconnects with a fresh list.
+#[derive(Default)]
 pub struct StateUpdateClients {
     clients: futures_util::lock::Mutex<
         HashMap<uuid::Uuid, HashMap<uuid::Uuid, mpsc::Sender<StateUpdateMessage>>>,
     >,
-    charger_updates: Vec<futures_util::lock::Mutex<()>>,
-}
-
-impl Default for StateUpdateClients {
-    fn default() -> Self {
-        Self {
-            clients: Default::default(),
-            charger_updates: (0..64)
-                .map(|_| futures_util::lock::Mutex::new(()))
-                .collect(),
-        }
-    }
+    charger_updates: std::sync::Mutex<HashMap<uuid::Uuid, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl StateUpdateClients {
     /// Hold while reading and sending updates for a charger, so updates for
     /// the same charger reach clients in the order they were read.
-    pub(crate) async fn lock_charger_updates(
-        &self,
-        charger_id: uuid::Uuid,
-    ) -> ChargerUpdatesGuard<'_> {
-        let shard = (charger_id.as_u128() % self.charger_updates.len() as u128) as usize;
-        self.charger_updates[shard].lock().await
+    pub(crate) async fn lock_charger_updates(&self, charger_id: uuid::Uuid) -> ChargerUpdatesGuard {
+        let lock = {
+            let mut locks = self.charger_updates.lock().unwrap();
+            match locks.get(&charger_id).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    // Locks nobody holds or waits for are dead.
+                    locks.retain(|_, lock| lock.strong_count() > 0);
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    locks.insert(charger_id, Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        ChargerUpdatesGuard {
+            _guard: lock.lock_owned().await,
+        }
     }
 
     /// Send DeviceRemoved after the removal was committed.
@@ -116,7 +121,7 @@ impl StateUpdateClients {
     /// `charger_id` from `lock_charger_updates`.
     pub(crate) async fn send_device_removed_locked(
         &self,
-        _ordering: &ChargerUpdatesGuard<'_>,
+        _ordering: &ChargerUpdatesGuard,
         charger_id: uuid::Uuid,
         user_ids: impl IntoIterator<Item = uuid::Uuid>,
     ) {

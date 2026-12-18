@@ -17,7 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use actix_web::{delete, web, HttpResponse, Responder};
+use actix_web::{delete, rt, web, HttpResponse, Responder};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
@@ -84,11 +84,26 @@ pub async fn remove(
     state: web::Data<AppState>,
     user_id: crate::models::uuid::Uuid,
     data: web::Json<DeleteChargerSchema>,
-    bridge_state: web::Data<BridgeState<'_>>,
+    bridge_state: web::Data<BridgeState<'static>>,
 ) -> Result<impl Responder, actix_web::Error> {
     let device_id = parse_uuid(&data.charger)?;
     let removed_user: uuid::Uuid = user_id.into();
 
+    // Detached, so a dropped request cannot commit the removal without the
+    // charger and clients being told.
+    rt::spawn(remove_access(state, bridge_state, device_id, removed_user))
+        .await
+        .map_err(|_| Error::InternalError)??;
+
+    Ok(HttpResponse::Ok())
+}
+
+async fn remove_access(
+    state: web::Data<AppState>,
+    bridge_state: web::Data<BridgeState<'static>>,
+    device_id: uuid::Uuid,
+    removed_user: uuid::Uuid,
+) -> actix_web::Result<()> {
     // Grants hold this lock from their transaction through their notification.
     // Holding it until the removal was announced keeps a concurrent regrant
     // from being followed by a stale RemoveUser or DeviceRemoved.
@@ -132,7 +147,7 @@ pub async fn remove(
         .await;
     drop(ordering);
 
-    Ok(HttpResponse::Ok())
+    Ok(())
 }
 
 #[cfg(test)]
