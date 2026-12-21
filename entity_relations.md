@@ -61,7 +61,8 @@ the tunneled device request. Firmware filenames replace `.` and `+` in the
 reported version with `_` and append `_index.html`.
 
 The service worker also stores the derived account-encryption key with its
-refresh expiration in Cache Storage, removes expired keys, and coalesces
+refresh expiration in IndexedDB, encrypted with a non-extractable Web Crypto
+key, removes expired keys, and coalesces
 successful JWT refresh responses for three minutes.
 `index.tsx` refreshes authentication periodically and checks `version.json` every
 ten minutes to offer a reload after a deployment.

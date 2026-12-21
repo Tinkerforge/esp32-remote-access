@@ -447,7 +447,7 @@ export async function refresh_access_token() {
         }, account.id);
         if (!refreshed || activeAccountLost()) return;
 
-        const hasSecret = await getSecretKeyFromServiceWorker(account.id);
+        const hasSecret = await hasStoredSecretKey(account.id);
         if (activeAccountLost()) return;
         if (!hasSecret) {
             logout(false);
@@ -457,7 +457,7 @@ export async function refresh_access_token() {
     } catch (e) {
         console.log("Failed to refresh access token:", e);
         if (activeAccountLost()) return;
-        const hasSecret = await getSecretKeyFromServiceWorker(account.id).catch(() => null);
+        const hasSecret = await hasStoredSecretKey(account.id).catch(() => false);
         if (activeAccountLost()) {
             return;
         }
@@ -690,7 +690,7 @@ export async function sweepSecretKeys() {
         // Waiting for the service worker without the lock does not block sign-in in other tabs.
         await navigator.serviceWorker.ready;
         // Sign-in and migration hold the lock exclusively while they store a key.
-        const missing = await navigator.locks.request(ACCOUNT_SESSION_LOCK, {mode: "shared"}, async () => {
+        const result = await navigator.locks.request(ACCOUNT_SESSION_LOCK, {mode: "shared"}, async () => {
             const keep = loadAccounts().filter((account) => !account.expired).map((account) => account.id);
             // TODO: Remove after 2027-03-21. Only sessions from before multi-account support are migrated.
             const migrated = loadMigratedAccount();
@@ -701,20 +701,55 @@ export async function sweepSecretKeys() {
                 type: MessageType.SweepSecrets,
                 data: {accounts: keep, legacy: localStorage.getItem(LEGACY_LOGIN_SALT_KEY) !== null},
             });
-            const result = response.data as SecretSweepResult | string | null;
+            const result = response.data as Partial<SecretSweepResult> | string | null;
             if (!result || typeof result !== "object" || !Array.isArray(result.missing)) {
                 throw `Failed to sweep secret keys in Service Worker: ${result}`;
             }
             for (const accountId of result.missing) {
                 expireAccount(accountId);
             }
-            return result.missing;
+            return {missing: result.missing, unmigrated: Array.isArray(result.unmigrated) ? result.unmigrated : []};
         });
-        if (missing.length > 0) {
+        if (result.missing.length > 0) {
             reconcileActiveAccount();
         }
+        // The account locks can only be taken after the shared session lock was released.
+        await migratePlainSecretKeys(result.unmigrated);
     } catch (e) {
         console.warn("Failed to remove expired secret keys:", e);
+    }
+}
+
+// TODO: Remove after 2027-03-21 together with the plain text secrets.
+// Moves keys that older versions stored as plain text. A refresh confirms the session of each
+// account first, and the service worker moves the key when it updates its expiration.
+async function migratePlainSecretKeys(accountIds: string[]) {
+    let expired = false;
+    for (const accountId of accountIds) {
+        try {
+            expired = await withAccountSessionLock(async () => {
+                if (!loadAccounts().some((account) => account.id === accountId && !account.expired)) {
+                    return false;
+                }
+                const {data, response} = await requestAccountRefresh(accountId);
+                if (data?.refresh_expires_at !== undefined) {
+                    await updateSecretKeyExpiration(accountId, data.refresh_expires_at);
+                    return false;
+                }
+                // Other failures are retried by the next sweep.
+                if (response.status !== 401) {
+                    return false;
+                }
+                expireAccount(accountId);
+                await clearSecretKeyFromServiceWorker(accountId).catch((e: unknown) => console.error("Failed to remove the secret key of an expired account:", e));
+                return true;
+            }, accountId) || expired;
+        } catch (e) {
+            console.warn("Failed to migrate the secret key of an account:", e);
+        }
+    }
+    if (expired) {
+        reconcileActiveAccount();
     }
 }
 
@@ -733,13 +768,18 @@ function sweepSecretKeysOnResume() {
     }
 }
 
-const secretKeyPromises = new Map<string | undefined, Promise<string | null>>();
-// Without an account the key from before multi-account support is returned.
-// Waits for the service worker to become ready, so a slow start is not mistaken for a
-// missing key. Do not call it while holding the session lock.
-export async function getSecretKeyFromServiceWorker(accountId?: string): Promise<string | null> {
+interface StoredSecretKey {
+    key: string | null,
+    // TODO: Remove after 2027-03-21 together with the plain text secrets.
+    migrationPending: boolean,
+}
+
+const secretKeyPromises = new Map<string | undefined, Promise<StoredSecretKey>>();
+
+function requestStoredSecretKey(accountId?: string): Promise<StoredSecretKey> {
+    const noKey = {key: null, migrationPending: false};
     if (isSecretCleanupPending(accountId)) {
-        return null;
+        return Promise.resolve(noKey);
     }
     const pending = secretKeyPromises.get(accountId);
     if (pending) {
@@ -752,13 +792,29 @@ export async function getSecretKeyFromServiceWorker(accountId?: string): Promise
         }
     };
     const promise = navigator.serviceWorker.ready.then(() => requestFromServiceWorker(
-        {type: MessageType.RequestSecret, account_id: accountId, data: null},
+        {type: MessageType.RequestSecret, account_id: accountId, accepts_migration_pending: true, data: null},
         {waitWhileAppSleeps: true, onTimeout: forgetPromise},
-    )).then((msg) => isSecretCleanupPending(accountId) ? null : msg.data as string | null)
+    )).then((msg) => isSecretCleanupPending(accountId)
+        ? noKey
+        : {key: msg.data as string | null, migrationPending: msg.migration_pending === true})
         .finally(forgetPromise);
     secretKeyPromises.set(accountId, promise);
 
     return promise;
+}
+
+// Without an account the key from before multi-account support is returned.
+// Waits for the service worker to become ready, so a slow start is not mistaken for a
+// missing key. Do not call it while holding the session lock.
+export async function getSecretKeyFromServiceWorker(accountId?: string): Promise<string | null> {
+    return (await requestStoredSecretKey(accountId)).key;
+}
+
+// Also true while the key is still stored as plain text by an older version.
+// It is moved by the next successful refresh, so the account stays signed in until then.
+async function hasStoredSecretKey(accountId: string): Promise<boolean> {
+    const stored = await requestStoredSecretKey(accountId);
+    return !!stored.key || stored.migrationPending;
 }
 
 export async function get_decrypted_secret() {

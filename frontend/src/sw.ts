@@ -18,6 +18,8 @@
  */
 
 import { Message, MessageType, FetchMessage, ResponseMessage, SecretSweepMessage, SecretSweepResult } from "./types";
+import * as secretStorage from "./secretStorage";
+import { isValidExpiration, nowSeconds } from "./secretStorage";
 
 declare const self: ServiceWorkerGlobalScope;
 declare const __BUILD_TIMESTAMP__: string;
@@ -26,6 +28,9 @@ const accessTokenRefreshes = new Map<string, { time: number, response: Response 
 
 const pendingResolvers = new Map<string, (response: Response) => void>();
 
+// TODO: Remove after 2027-03-21. Older versions stored the keys as plain text in this cache.
+// Account keys are moved to secretStorage once their session is refreshed. Only this
+// migration and the migration of sessions from before multi-account support read them.
 const SECRET_CACHE_NAME = 'secret-cache-v1';
 // TODO: Remove after 2027-03-21. Only frontends from before multi-account support store this key.
 const LEGACY_SECRET_KEY = 'secret-key';
@@ -45,10 +50,13 @@ function secretCacheKey(accountId?: string) {
     return accountId ? `${SECRET_KEY_PREFIX}${accountId}` : LEGACY_SECRET_KEY;
 }
 
-// Deleting a secret also deletes the reservation of its account. This rejects writes
-// that were started before the deletion, even if the service worker restarted since.
 function reservationCacheKey(accountId: string) {
     return `${RESERVATION_PREFIX}${accountId}`;
+}
+
+// Opening a cache creates it, so a missing cache is not opened.
+async function openSecretCache(): Promise<Cache | null> {
+    return await caches.has(SECRET_CACHE_NAME) ? await caches.open(SECRET_CACHE_NAME) : null;
 }
 
 function cacheEntryName(request: Request): string | null {
@@ -61,10 +69,6 @@ async function cachedText(cache: Cache, key: string): Promise<string | null> {
     return response ? await response.text() : null;
 }
 
-function nowSeconds() {
-    return Math.floor(Date.now() / 1000);
-}
-
 // TODO: Remove after 2027-03-21. Only needed for keys that older frontends stored without an expiration.
 // Matches the lifetime of refresh tokens in the backend.
 const MAX_SESSION_AGE_SECONDS = 60 * 24 * 60 * 60;
@@ -75,23 +79,18 @@ function latestSessionExpiration() {
     return nowSeconds() + MAX_SESSION_AGE_SECONDS;
 }
 
-interface SecretRecord {
+interface PlainSecretRecord {
     key: string,
-    // Unix timestamp in seconds, like the refresh_expires_at returned by the server.
     expires_at: number,
 }
 
-function isValidExpiration(expiresAt: unknown): expiresAt is number {
-    return typeof expiresAt === "number" && Number.isFinite(expiresAt);
-}
-
-function parseSecretRecord(text: string): SecretRecord | null {
+function parseSecretRecord(text: string): PlainSecretRecord | null {
     // TODO: Remove after 2027-03-21. Older versions stored the key as plain text without an expiration.
     if (!text.startsWith("{")) {
         return text ? { key: text, expires_at: latestSessionExpiration() } : null;
     }
     try {
-        const record = JSON.parse(text) as Partial<SecretRecord>;
+        const record = JSON.parse(text) as Partial<PlainSecretRecord>;
         if (typeof record.key === "string" && record.key && isValidExpiration(record.expires_at)) {
             return { key: record.key, expires_at: record.expires_at };
         }
@@ -101,12 +100,8 @@ function parseSecretRecord(text: string): SecretRecord | null {
     return null;
 }
 
-async function writeSecretRecord(cache: Cache, name: string, record: SecretRecord) {
-    await cache.put(name, new Response(JSON.stringify(record)));
-}
-
 // Returns null and removes the record if it is expired or invalid.
-async function readSecretRecord(cache: Cache, name: string): Promise<SecretRecord | null> {
+async function readSecretRecord(cache: Cache, name: string): Promise<PlainSecretRecord | null> {
     const text = await cachedText(cache, name);
     if (text === null) {
         return null;
@@ -118,54 +113,78 @@ async function readSecretRecord(cache: Cache, name: string): Promise<SecretRecor
     }
     // TODO: Remove after 2027-03-21. Converts plain text keys of older versions.
     if (!text.startsWith("{")) {
-        await writeSecretRecord(cache, name, record);
+        await cache.put(name, new Response(JSON.stringify(record)));
     }
     return record;
+}
+
+async function readPlainSecret(accountId?: string): Promise<PlainSecretRecord | null> {
+    const cache = await openSecretCache();
+    return cache ? await readSecretRecord(cache, secretCacheKey(accountId)) : null;
+}
+
+async function deletePlainSecret(cache: Cache, accountId: string) {
+    await cache.delete(reservationCacheKey(accountId));
+    await cache.delete(secretCacheKey(accountId));
+}
+
+// TODO: Remove after 2027-03-21 together with SECRET_CACHE_NAME.
+// Moves a key stored as plain text, once a refresh confirmed the session of its account.
+// The plain text is only removed after the new record was verified.
+async function migratePlainSecret(accountId: string, expiresAt: number) {
+    const cache = await openSecretCache();
+    const record = cache ? await readSecretRecord(cache, secretCacheKey(accountId)) : null;
+    if (!cache || !record) {
+        return;
+    }
+    if (await secretStorage.importSecret(accountId, record.key, expiresAt) && await secretStorage.readSecret(accountId) !== record.key) {
+        throw new Error("The migrated secret could not be verified");
+    }
+    await deletePlainSecret(cache, accountId);
 }
 
 async function reserveSecretKey(accountId?: string): Promise<string> {
     if (!accountId) {
         throw new Error("Secrets can only be stored for an account");
     }
-    const cache = await caches.open(SECRET_CACHE_NAME);
-    const existing = await cachedText(cache, reservationCacheKey(accountId));
-    if (existing) {
-        return existing;
-    }
-    const reservation = crypto.randomUUID();
-    await cache.put(reservationCacheKey(accountId), new Response(reservation));
-    return reservation;
+    return await secretStorage.reserveSecret(accountId);
 }
 
 // Without an expiration the latest one the session can have is used.
 // TODO: Remove after 2027-03-21 and make expiresAt required. Only older tabs and migrations
 // started by older versions store a key without an expiration.
-async function storeSecretKeyInCache(secretKey: string, accountId?: string, reservation?: string, expiresAt?: number): Promise<void> {
+async function storeSecretKey(secretKey: string, accountId?: string, reservation?: string, expiresAt?: number): Promise<void> {
     if (!accountId) {
         throw new Error("Secrets can only be stored for an account");
     }
-    if (typeof secretKey !== "string" || !secretKey) {
-        throw new Error("Invalid secret");
+    await secretStorage.storeSecret(accountId, secretKey, expiresAt ?? latestSessionExpiration(), reservation);
+    const cache = await openSecretCache();
+    if (cache) {
+        await deletePlainSecret(cache, accountId);
     }
-    const record = { key: secretKey, expires_at: expiresAt ?? latestSessionExpiration() };
-    if (!isValidExpiration(record.expires_at) || record.expires_at <= nowSeconds()) {
-        throw new Error("The session of the secret has expired");
-    }
-    const cache = await caches.open(SECRET_CACHE_NAME);
-    if (!reservation || await cachedText(cache, reservationCacheKey(accountId)) !== reservation) {
-        throw new Error("The secret was deleted after the reservation");
-    }
-    await writeSecretRecord(cache, secretCacheKey(accountId), record);
 }
 
-async function getSecretKeyFromCache(accountId?: string): Promise<string | null> {
+// Without an account the key from before multi-account support is returned.
+// TODO: Remove acceptsPending after 2027-03-21 together with migratePlainSecret.
+// Tabs loaded before the migration do not know migration_pending and would log out
+// without a key, so they still receive the plain text key.
+async function getSecretKey(accountId?: string, acceptsPending = false): Promise<Partial<Message>> {
     try {
-        const cache = await caches.open(SECRET_CACHE_NAME);
-        return (await readSecretRecord(cache, secretCacheKey(accountId)))?.key ?? null;
+        if (!accountId) {
+            return { data: (await readPlainSecret())?.key ?? null };
+        }
+        const key = await secretStorage.readSecret(accountId);
+        if (key) {
+            return { data: key };
+        }
+        const plain = await readPlainSecret(accountId);
+        if (plain) {
+            return acceptsPending ? { data: null, migration_pending: true } : { data: plain.key };
+        }
     } catch (e) {
-        console.error('Service Worker: Failed to get secretKey from cache:', e);
+        console.error('Service Worker: Failed to get secretKey:', e);
     }
-    return null;
+    return { data: null };
 }
 
 // Called after the refresh session of the account was rotated. A missing secret is not restored.
@@ -173,12 +192,8 @@ async function updateSecretExpiration(accountId?: string, expiresAt?: number): P
     if (!accountId || !isValidExpiration(expiresAt)) {
         throw new Error("Invalid expiration");
     }
-    const cache = await caches.open(SECRET_CACHE_NAME);
-    const name = secretCacheKey(accountId);
-    const record = await readSecretRecord(cache, name);
-    if (record) {
-        await writeSecretRecord(cache, name, { ...record, expires_at: expiresAt });
-    }
+    await migratePlainSecret(accountId, expiresAt);
+    await secretStorage.updateSecretExpiration(accountId, expiresAt);
 }
 
 // Removes expired and invalid secrets. With a sweep message, secrets and reservations of
@@ -187,42 +202,59 @@ async function sweepSecretKeys(keep?: SecretSweepMessage): Promise<SecretSweepRe
     if (keep !== undefined && (!keep || !Array.isArray(keep.accounts) || keep.accounts.some((id) => typeof id !== "string"))) {
         throw new Error("Invalid sweep message");
     }
-    const kept = new Set(keep?.accounts);
-    const isRemoved = (accountId: string) => keep !== undefined && !kept.has(accountId);
-    const missing = new Set(kept);
-    const cache = await caches.open(SECRET_CACHE_NAME);
-    for (const request of await cache.keys()) {
-        const name = cacheEntryName(request);
-        // TODO: Remove after 2027-03-21 together with LEGACY_SECRET_KEY.
-        if (name === LEGACY_SECRET_KEY) {
-            if (keep && !keep.legacy) {
+    const kept = keep ? new Set(keep.accounts) : undefined;
+    const usable = await secretStorage.sweepSecrets(kept);
+    const unmigrated = new Set<string>();
+    // TODO: Remove after 2027-03-21 together with SECRET_CACHE_NAME.
+    const cache = await openSecretCache();
+    if (cache) {
+        for (const request of await cache.keys()) {
+            const name = cacheEntryName(request);
+            if (name === LEGACY_SECRET_KEY) {
+                if (keep && !keep.legacy) {
+                    await cache.delete(name);
+                } else {
+                    await readSecretRecord(cache, name);
+                }
+            } else if (name?.startsWith(SECRET_KEY_PREFIX)) {
+                const accountId = name.substring(SECRET_KEY_PREFIX.length);
+                if ((kept && !kept.has(accountId)) || usable.has(accountId)) {
+                    await cache.delete(name);
+                } else if (await readSecretRecord(cache, name)) {
+                    unmigrated.add(accountId);
+                }
+            } else if (name?.startsWith(RESERVATION_PREFIX)) {
                 await cache.delete(name);
-            } else {
-                await readSecretRecord(cache, name);
             }
-        } else if (name?.startsWith(SECRET_KEY_PREFIX)) {
-            const accountId = name.substring(SECRET_KEY_PREFIX.length);
-            if (isRemoved(accountId)) {
-                await cache.delete(name);
-            } else if (await readSecretRecord(cache, name)) {
-                missing.delete(accountId);
-            }
-        } else if (name?.startsWith(RESERVATION_PREFIX) && isRemoved(name.substring(RESERVATION_PREFIX.length))) {
-            await cache.delete(name);
+        }
+        if ((await cache.keys()).length === 0) {
+            await caches.delete(SECRET_CACHE_NAME);
         }
     }
-    return { missing: [...missing] };
+    const accounts = [...new Set(keep?.accounts)];
+    return {
+        missing: accounts.filter((id) => !usable.has(id) && !unmigrated.has(id)),
+        unmigrated: accounts.filter((id) => unmigrated.has(id)),
+    };
 }
 
-async function clearSecretKeyFromCache(accountId?: string): Promise<void> {
-    const cache = await caches.open(SECRET_CACHE_NAME);
+async function clearSecretKey(accountId?: string): Promise<void> {
     if (accountId) {
-        await cache.delete(reservationCacheKey(accountId));
+        await secretStorage.deleteSecret(accountId);
     }
-    await cache.delete(secretCacheKey(accountId));
+    const cache = await openSecretCache();
+    if (!cache) {
+        return;
+    }
+    if (accountId) {
+        await deletePlainSecret(cache, accountId);
+    } else {
+        await cache.delete(LEGACY_SECRET_KEY);
+    }
 }
 
-async function clearAllSecretKeysFromCache(): Promise<void> {
+async function clearAllSecretKeys(): Promise<void> {
+    await secretStorage.deleteAllSecrets();
     await caches.delete(SECRET_CACHE_NAME);
 }
 
@@ -406,7 +438,7 @@ async function handleMessage(e: ExtendableMessageEvent) {
 
         case MessageType.StoreSecret:
             await answerSecretMessage(e, msg, async () => {
-                await storeSecretKeyInCache(msg.data as string, msg.account_id, msg.reservation, msg.expires_at);
+                await storeSecretKey(msg.data as string, msg.account_id, msg.reservation, msg.expires_at);
                 return { data: "stored" };
             });
             break;
@@ -423,19 +455,19 @@ async function handleMessage(e: ExtendableMessageEvent) {
             break;
 
         case MessageType.RequestSecret:
-            await answerSecretMessage(e, msg, async () => ({ data: await getSecretKeyFromCache(msg.account_id) }));
+            await answerSecretMessage(e, msg, () => getSecretKey(msg.account_id, msg.accepts_migration_pending === true));
             break;
 
         case MessageType.ClearSecret:
             await answerSecretMessage(e, msg, async () => {
-                await clearSecretKeyFromCache(msg.account_id);
+                await clearSecretKey(msg.account_id);
                 return { data: "cleared" };
             });
             break;
 
         case MessageType.ClearAllSecrets:
             await answerSecretMessage(e, msg, async () => {
-                await clearAllSecretKeysFromCache();
+                await clearAllSecretKeys();
                 return { data: "cleared" };
             });
             break;

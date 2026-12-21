@@ -61,7 +61,8 @@ sequenceDiagram
     Backend-->>Browser: Encrypted secret, secret_salt, secret_nonce
     Browser->>SW: Reserve storing the secret key of the account
     Note over Browser: Derive secret_key from password and secret_salt
-    Browser->>SW: Store Base64 secret_key and refresh expiration with the reservation in Cache Storage
+    Browser->>SW: Store Base64 secret_key and refresh expiration with the reservation
+    Note over SW: Encrypt the key with a new non-extractable AES-GCM key<br/>Store both in IndexedDB
     Note over Browser: Add the account with its login salt to local storage<br/>Reload the page with the new account selected
     Note over Browser: Decrypt account secret when needed<br/>Derive its public key locally
 ```
@@ -154,6 +155,17 @@ session lock in shared mode, so it can not overlap sign-in or migration, and
 removes keys and reservations of accounts that are no longer logged in. The
 key of a migration in progress is kept. Accounts left without a key are marked
 expired, so every tab showing them stops using them.
+
+Older versions stored the keys as plain text in Cache Storage. The service
+worker moves such a key into IndexedDB when it updates the key's expiration
+after a successful refresh, and removes the plain text once the new record was
+read back. Until then the account stays signed in, but its key is not used.
+Tabs loaded before this version still receive the plain key, so they do not
+mistake a pending migration for a missing key. The
+sweep reports accounts whose key still waits for this. The tab refreshes each of
+them under its account lock and expires those whose session is rejected.
+Other failures are retried by the next sweep. A refresh that fails with a
+server error keeps the session cookies, so the retry can still succeed.
 
 ## Register a device
 

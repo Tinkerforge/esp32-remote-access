@@ -29,24 +29,44 @@ The backend stores the ciphertext, nonce and salt, and separately applies
 Argon2 to the submitted `login_key` with a fresh server-side salt before storing
 its password hash.
 
-The browser keeps the Base64-encoded **derived `secret_key`** of every logged in
-account in the service worker's Cache Storage (`secret-cache-v1`, key
-`secret-key/ACCOUNT_UUID`). Each entry is a JSON record `{key, expires_at}`.
-`expires_at` is the refresh session's expiration as a Unix timestamp in seconds.
-A key stored as plain text by an older version is given the longest remaining
-session lifetime (60 days from when it is first read) until its account's next
-refresh. The account list in local storage (`accounts`)
+The browser keeps the derived `secret_key` of every logged in account in the
+service worker's IndexedDB database (`account-secrets`, object store
+`secrets`, keyed by account UUID). Each record holds the Base64 key encrypted
+with AES-256-GCM under a non-extractable Web Crypto key of the account, the
+wrapping key itself, a random 12-byte IV and `expires_at`. Every write uses a
+new wrapping key and IV. The additional authenticated data
+`secret-v1/ACCOUNT_UUID` binds the ciphertext to its account and the storage
+version (`version: 1`), so a record moved to another account fails to decrypt
+and is removed. Records are written and removed in IndexedDB transactions.
+`expires_at` is the refresh session's expiration as a Unix timestamp in
+seconds. The account list in local storage (`accounts`)
 holds each account's UUID, email, login salt, whether its refresh session
 expired, and a random session ID that changes with every login. The decrypted
 secret and public key of the account shown in a tab are also held in frontend
 memory when needed.
-The service-worker cache survives worker restarts; it is not merely an in-memory
-variable. Logging out of an account clears its key.
+The database survives worker and browser restarts. Logging out of an account
+clears its key. Without IndexedDB or support for storing a `CryptoKey`, the
+key is not stored and signing in fails. There is no fallback to plain text.
+Scripts of the same origin can still use a stored wrapping key to decrypt its
+record, and the records offer no protection against access to the browser
+profile.
 
-Storing a key requires a reservation (`secret-reservation/ACCOUNT_UUID` in the
-same cache) that the frontend requests before deriving the key. Deleting the
-account's key also deletes its reservation, so a write started before a logout
-is rejected and can not restore the key. The service worker answers every
+Older versions stored the keys as plain text in Cache Storage
+(`secret-cache-v1`, key `secret-key/ACCOUNT_UUID`), either as a JSON record
+`{key, expires_at}` or as the plain key. A plain key is given the longest
+remaining session lifetime (60 days from when it is first read). The service
+worker moves such a key into IndexedDB after a successful refresh of its
+account's session, verifies the new record and only then removes the old
+entry, so an interrupted migration is resumed by the next refresh. Until then
+the key is reported as pending migration and is not returned. Tabs loaded
+before this version do not understand that answer, so they still receive the
+plain key. Expired, invalid
+and orphaned entries are removed, as is the cache once it is empty.
+
+Storing a key requires a reservation (object store `reservations`) that the
+frontend requests before deriving the key. Deleting the account's key also
+deletes its reservation, so a write started before a logout is rejected and
+can not restore the key. The service worker answers every
 deletion and handles secret operations in the order it receives them. A
 deletion the service worker did not confirm is recorded in local storage
 (`pendingSecretCleanup`, containing only account UUIDs). Keys of these
@@ -61,7 +81,8 @@ these fields as opaque strings; it does not enforce their encryption format.
 
 Implementation: [frontend/src/utils.tsx](frontend/src/utils.tsx),
 [Register.tsx](frontend/src/components/Register.tsx),
-[Login.tsx](frontend/src/components/Login.tsx), [sw.ts](frontend/src/sw.ts).
+[Login.tsx](frontend/src/components/Login.tsx), [sw.ts](frontend/src/sw.ts),
+[secretStorage.ts](frontend/src/secretStorage.ts).
 
 ## Device authorization token
 

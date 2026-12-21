@@ -213,7 +213,7 @@ describe('utils', () => {
       withServiceWorker(postMessage);
 
       const key = await utils.getSecretKeyFromServiceWorker('account-1');
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.RequestSecret, id: expect.any(String), account_id: 'account-1', data: null });
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.RequestSecret, id: expect.any(String), account_id: 'account-1', accepts_migration_pending: true, data: null });
       expect(key).toBe('encoded');
     });
 
@@ -327,7 +327,7 @@ describe('utils', () => {
     function sweepingWorker(missing: string[] | string) {
       const postMessage = vi.fn((msg: Message) => {
         if (msg.type === MessageType.SweepSecrets) {
-          triggerSWMessage({ type: msg.type, id: msg.id, data: typeof missing === 'string' ? missing : { missing } });
+          triggerSWMessage({ type: msg.type, id: msg.id, data: typeof missing === 'string' ? missing : { missing, unmigrated: [] } });
         }
       });
       withServiceWorker(postMessage);
@@ -400,6 +400,78 @@ describe('utils', () => {
 
       expect(warn).toHaveBeenCalled();
       expect(expireAccount).not.toHaveBeenCalled();
+    });
+
+    // TODO: Remove after 2027-03-21 together with the plain text secrets.
+    describe('migration of plain text secrets', () => {
+      function migratingWorker(unmigrated: string[]) {
+        const postMessage = vi.fn((msg: Message) => {
+          if (msg.type === MessageType.SweepSecrets) {
+            triggerSWMessage({ type: msg.type, id: msg.id, data: { missing: [], unmigrated } });
+          } else {
+            answerSecretManagement(msg);
+          }
+        });
+        withServiceWorker(postMessage);
+        return postMessage;
+      }
+
+      it('moves the secrets after refreshing the session of each account', async () => {
+        const postMessage = migratingWorker(['account-1', 'account-2']);
+        refreshResponds(() => ({ data: { refresh_expires_at: 1234 }, error: undefined, response: { status: 200 } }));
+
+        await utils.sweepSecretKeys();
+
+        expect(navigator.locks.request).toHaveBeenCalledWith('refreshLock:account-2', expect.any(Function));
+        for (const accountId of ['account-1', 'account-2']) {
+          expect(utils.publicClient.GET).toHaveBeenCalledWith('/accounts/{account_id}/auth/jwt_refresh', expect.objectContaining({ params: { path: { account_id: accountId } } }));
+          expect(postMessage).toHaveBeenCalledWith({ type: MessageType.UpdateSecretExpiration, id: expect.any(String), account_id: accountId, expires_at: 1234, data: null });
+        }
+        expect(expireAccount).not.toHaveBeenCalled();
+      });
+
+      it('expires an account whose session is no longer valid', async () => {
+        const invalidated = vi.fn();
+        utils.onActiveAccountInvalidated(invalidated);
+        const postMessage = migratingWorker(['account-2']);
+        refreshResponds(() => ({ error: 'unauthorized', response: { status: 401 } }));
+
+        await utils.sweepSecretKeys();
+
+        expect(expireAccount).toHaveBeenCalledWith('account-2');
+        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: 'account-2', data: null });
+        expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.UpdateSecretExpiration }));
+        expect(invalidated).not.toHaveBeenCalled();
+      });
+
+      it('retries later when the session can not be refreshed', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const postMessage = migratingWorker(['account-1', 'account-2']);
+        let calls = 0;
+        refreshResponds(() => {
+          calls++;
+          if (calls === 1) {
+            throw new Error('offline');
+          }
+          return { error: 'bad_gateway', response: { status: 502 } };
+        });
+
+        await utils.sweepSecretKeys();
+
+        expect(calls).toBe(2);
+        expect(expireAccount).not.toHaveBeenCalled();
+        expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ClearSecret }));
+        expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.UpdateSecretExpiration }));
+      });
+
+      it('skips accounts that were logged out in the meantime', async () => {
+        migratingWorker(['account-3']);
+        refreshResponds(() => ({ data: { refresh_expires_at: 1234 }, error: undefined, response: { status: 200 } }));
+
+        await utils.sweepSecretKeys();
+
+        expect(utils.publicClient.GET).not.toHaveBeenCalled();
+      });
     });
 
     it('sweeps periodically and on resume once started', async () => {
@@ -584,6 +656,26 @@ describe('utils', () => {
 
       await utils.refresh_access_token();
       expect(logoutSpy).toHaveBeenCalledWith(false);
+    });
+
+    // TODO: Remove after 2027-03-21 together with the plain text secrets.
+    it.each([
+      ['fails', () => { throw new Error('Network timeout'); }],
+      ['returns 502', () => ({ error: 'bad_gateway', response: { status: 502 } })],
+    ])('keeps the user logged in while a plain text secret waits for a refresh that %s', async (_name, refresh) => {
+      silenceConsole();
+      withServiceWorker(vi.fn((msg: Message) => {
+        if (msg.type === MessageType.RequestSecret) {
+          triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: null, migration_pending: true });
+        }
+      }));
+      refreshResponds(refresh);
+      utils.loggedIn.value = utils.AppState.Loading;
+
+      await utils.refresh_access_token();
+      expect(logoutSpy).not.toHaveBeenCalled();
+      expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+      expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
     });
 
     it('catch block calls logout when getSecretKeyFromServiceWorker times out', async () => {

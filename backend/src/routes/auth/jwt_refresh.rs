@@ -183,11 +183,15 @@ async fn refresh_session(req: HttpRequest) -> actix_web::Result<HttpResponse> {
 }
 
 /// Turn `err` into a response that also removes the session cookies of `scope`.
+/// Server errors keep the cookies, so the session can be refreshed again once the error is resolved.
 pub(crate) fn clear_session(
     err: actix_web::Error,
     scope: SessionScope,
 ) -> actix_web::Result<HttpResponse> {
     let mut response = err.error_response();
+    if response.status().is_server_error() {
+        return Ok(response);
+    }
     for cookie in scope.removal_cookies() {
         response
             .headers_mut()
@@ -212,7 +216,7 @@ mod tests {
         models::token_claims::TokenClaims, routes::user::tests::TestUser, tests::configure,
     };
 
-    use super::jwt_refresh;
+    use super::*;
 
     #[actix_web::test]
     async fn request_new_token() {
@@ -392,5 +396,18 @@ mod tests {
             .filter(|resp| resp.status().is_success())
             .count();
         assert_eq!(succeeded, 1);
+    }
+
+    #[test]
+    fn clear_session_keeps_cookies_on_server_errors() {
+        let scope = SessionScope::Account(uuid::Uuid::new_v4());
+
+        let response = clear_session(ErrorUnauthorized("Session expired"), scope).unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(response.headers().get_all(SET_COOKIE).count(), 2);
+
+        let response = clear_session(Error::InternalError.into(), scope).unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(response.headers().get_all(SET_COOKIE).count(), 0);
     }
 }

@@ -57,7 +57,7 @@ These routes do not require an access JWT.
 | POST | `/auth/login` | Validate `{email, login_key}` and set site-wide cookies |
 | POST | `/auth/account_login` | Validate `{email, login_key}`, set account-scoped cookies and return `{id, refresh_expires_at}` |
 | POST | `/auth/migrate_session` | Consume the site-wide refresh session, set account-scoped cookies, remove the site-wide cookies and return `{id, refresh_expires_at}` |
-| GET | `/auth/jwt_refresh` | Rotate the refresh session and issue new cookies; requires refresh JWT. Below `/accounts/{account_id}` returns `{refresh_expires_at}`, the site-wide route returns an empty body |
+| GET | `/auth/jwt_refresh` | Rotate the refresh session and issue new cookies; requires refresh JWT. Below `/accounts/{account_id}` returns `{refresh_expires_at}`, the site-wide route returns an empty body. A rejected session also removes the cookies, a server error keeps them |
 | POST | `/accounts/{account_id}/auth/end_session` | Delete the account's refresh session named by the refresh cookie and clear the cookies. Succeeds without a valid session |
 | GET | `/auth/start_recovery?email=...` | Email a recovery link; unknown accounts also return 200 |
 | POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation |
