@@ -101,4 +101,19 @@ describe('Alert component & showAlert', () => {
     rerender(<real.ErrorAlert />);
     expect(screen.getByText('Persistent')).toBeTruthy();
   });
+
+  it('shows deferred alerts once after the next load', async () => {
+    const real = await vi.importActual<typeof import('../Alert')>('../Alert');
+    real.deferAlert('Deferred warning', 'warning');
+    expect(JSON.parse(sessionStorage.getItem('deferredAlerts')!)).toEqual([{ text: 'Deferred warning', variant: 'warning' }]);
+
+    await real.showDeferredAlerts();
+    const { rerender } = render(<real.ErrorAlert />);
+    expect(screen.getByText('Deferred warning')).toBeTruthy();
+    expect(sessionStorage.getItem('deferredAlerts')).toBeNull();
+
+    await real.showDeferredAlerts();
+    rerender(<real.ErrorAlert />);
+    expect(screen.getAllByText('Deferred warning')).toHaveLength(1);
+  });
 });

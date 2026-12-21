@@ -4,7 +4,8 @@ import * as NavbarModule from '../Navbar';
 import { connected as connectedSignal } from '../Navbar';
 import { useLocation } from 'preact-iso';
 import * as locationModule from 'preact-iso';
-import { fetchClient, AppState, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, createAccountClient, leaveAccount } from '../../utils';
+import { fetchClient, AppState, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, leaveAccount } from '../../utils';
+import { deferAlert, showAlert } from '../Alert';
 import Median from 'median-js-bridge';
 import { removeAccount, removeAllAccounts, switchAccount, updateAccount } from '../../accounts';
 import { addAccountEmail } from '../AccountSwitcher';
@@ -216,49 +217,87 @@ describe('Navbar', () => {
     expect(Median.sidebar.setItems).not.toHaveBeenCalled();
   });
 
-  it('logout() clears state and calls API (single session)', async () => {
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockReset();
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ error: undefined });
+  it('logout() ends the session and removes the secret of the account', async () => {
+    await NavbarModule.logout(false);
 
-  const actual = await vi.importActual<typeof import('../Navbar')>('../Navbar');
-    await actual.logout(false);
-
-    expect(fetchClient.GET).toHaveBeenCalledWith('/user/logout', { params: { query: { logout_all: false } }, credentials: 'same-origin' });
+    expect(endAccountSession).toHaveBeenCalledWith('active-id');
+    expect(fetchClient.GET).not.toHaveBeenCalledWith('/user/logout', expect.anything());
     expect(resetSecret).toHaveBeenCalled();
     expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
     expect(removeAccount).toHaveBeenCalledWith('active-id');
     expect(leaveAccount).toHaveBeenCalled();
+    expect(showAlert).not.toHaveBeenCalled();
+    expect(deferAlert).not.toHaveBeenCalled();
+  });
+
+  it('logout() removes the account locally when the server and storage fail', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(endAccountSession).mockResolvedValueOnce(false);
+    vi.mocked(clearSecretKeyFromServiceWorker).mockRejectedValueOnce('broken');
+
+    await NavbarModule.logout(false);
+
+    expect(removeAccount).toHaveBeenCalledWith('active-id');
+    expect(leaveAccount).toHaveBeenCalled();
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_secret_failed', 'danger');
+  });
+
+  it('logout() shows the problems after switching to another account', async () => {
+    vi.mocked(endAccountSession).mockResolvedValueOnce(false);
+    vi.mocked(leaveAccount).mockReturnValueOnce(true);
+
+    await NavbarModule.logout(false);
+
+    expect(deferAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
+    expect(showAlert).not.toHaveBeenCalled();
+  });
+
+  it('logout(true) ends all sessions of the account', async () => {
+    vi.mocked(fetchClient.GET).mockResolvedValueOnce({ error: undefined, response: new Response() });
+
+    await NavbarModule.logout(true);
+
+    expect(fetchClient.GET).toHaveBeenCalledWith('/user/logout', { params: { query: { logout_all: true } }, credentials: 'same-origin' });
+    expect(endAccountSession).not.toHaveBeenCalled();
+    expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
+    expect(removeAccount).toHaveBeenCalledWith('active-id');
+  });
+
+  it('logout(true) still logs out locally when ending all sessions fails', async () => {
+    vi.mocked(fetchClient.GET).mockResolvedValueOnce({ error: 'boom', response: new Response() });
+
+    await NavbarModule.logout(true);
+
+    expect(endAccountSession).toHaveBeenCalledWith('active-id');
+    expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
+    expect(removeAccount).toHaveBeenCalledWith('active-id');
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
   });
 
   it('logoutAllAccounts() ends the session of every logged in account without refreshing', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 401 }));
-
     await NavbarModule.logoutAllAccounts();
 
-    expect(fetchSpy.mock.calls).toEqual([
-      ['/api/accounts/active-id/user/logout?logout_all=false', { credentials: 'same-origin' }],
-      ['/api/accounts/other-id/user/logout?logout_all=false', { credentials: 'same-origin' }],
-    ]);
-    expect(createAccountClient).not.toHaveBeenCalled();
+    expect(vi.mocked(endAccountSession).mock.calls).toEqual([['active-id'], ['other-id']]);
+    expect(fetchClient.GET).not.toHaveBeenCalledWith('/user/logout', expect.anything());
     expect(leaveAccount).not.toHaveBeenCalled();
     expect(resetSecret).toHaveBeenCalled();
     expect(clearAllSecretKeysFromServiceWorker).toHaveBeenCalled();
     expect(removeAllAccounts).toHaveBeenCalled();
     expect(loggedIn.value).toBe(AppState.LoggedOut);
+    expect(showAlert).not.toHaveBeenCalled();
   });
 
-  it('logout() shows alert when logout_all fails', async () => {
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockReset();
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ error: 'boom' });
-  const { showAlert } = await vi.importMock<typeof import('../Alert')>('../Alert');
-    const showAlertSpy = showAlert as unknown as ReturnType<typeof vi.fn>;
+  it('logoutAllAccounts() reports sessions and secrets that could not be removed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(endAccountSession).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    vi.mocked(clearAllSecretKeysFromServiceWorker).mockRejectedValueOnce('broken');
 
-  const actual = await vi.importActual<typeof import('../Navbar')>('../Navbar');
-    await actual.logout(true);
+    await NavbarModule.logoutAllAccounts();
 
-    expect(showAlertSpy).toHaveBeenCalledWith('boom', 'danger');
-    expect(resetSecret).not.toHaveBeenCalled();
-    expect(removeAccount).not.toHaveBeenCalled();
+    expect(removeAllAccounts).toHaveBeenCalled();
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_secret_failed', 'danger');
   });
 
   it('setAppNavigation configures sidebar via Median', async () => {
@@ -270,14 +309,11 @@ describe('Navbar', () => {
   });
 
   it('clicking logout link triggers logout(false)', async () => {
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockReset();
-    (fetchClient.GET as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ error: undefined });
     render(<CustomNavbar />);
 
     const logoutLink = screen.getByText('logout');
     fireEvent.click(logoutLink);
 
-    await Promise.resolve();
-    expect(fetchClient.GET).toHaveBeenCalledWith('/user/logout', { params: { query: { logout_all: false } }, credentials: 'same-origin' });
+    await waitFor(() => expect(endAccountSession).toHaveBeenCalledWith('active-id'));
   });
 });

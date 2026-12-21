@@ -521,6 +521,7 @@ vi.mock('./utils', () => ({
   // App/login related state & helpers for Login component tests
   AppState: { Loading: 0, LoggedIn: 1, LoggedOut: 2, Recovery: 3 },
   loggedIn: { value: 0 },
+  reserveSecretKeyStorage: vi.fn().mockResolvedValue('reservation'),
   storeSecretKeyInServiceWorker: vi.fn(),
   isDebugMode: { value: false },
   resetSecret: vi.fn(),
@@ -528,6 +529,7 @@ vi.mock('./utils', () => ({
   clearLegacySession: vi.fn().mockResolvedValue(undefined),
   clearSecretKeyFromServiceWorker: vi.fn().mockResolvedValue(undefined),
   clearAllSecretKeysFromServiceWorker: vi.fn().mockResolvedValue(undefined),
+  endAccountSession: vi.fn().mockResolvedValue(true),
   FRONTEND_URL: '',
   refresh_access_token: vi.fn(),
   startVersionChecking: vi.fn(),
@@ -565,6 +567,7 @@ vi.mock('./utils.js', () => ({
   concat_salts: vi.fn(),
   AppState: { Loading: 0, LoggedIn: 1, LoggedOut: 2, Recovery: 3 },
   loggedIn: { value: 0 },
+  reserveSecretKeyStorage: vi.fn().mockResolvedValue('reservation'),
   storeSecretKeyInServiceWorker: vi.fn(),
   isDebugMode: { value: false },
   resetSecret: vi.fn(),
@@ -572,6 +575,7 @@ vi.mock('./utils.js', () => ({
   clearLegacySession: vi.fn().mockResolvedValue(undefined),
   clearSecretKeyFromServiceWorker: vi.fn().mockResolvedValue(undefined),
   clearAllSecretKeysFromServiceWorker: vi.fn().mockResolvedValue(undefined),
+  endAccountSession: vi.fn().mockResolvedValue(true),
   FRONTEND_URL: '',
   refresh_access_token: vi.fn(),
   startVersionChecking: vi.fn(),
@@ -639,6 +643,7 @@ vi.mock('./components/Navbar', async (importOriginal) => {
 // Also mock direct Alert import path used by components (Navbar imports './Alert')
 vi.mock('./Alert', () => ({
   showAlert: vi.fn(),
+  deferAlert: vi.fn(),
 }));
 
 // Mock PasswordComponent
@@ -815,6 +820,8 @@ beforeAll(() => {
 // Provide a consistent mock for modules importing './components/Alert'
 vi.mock('./components/Alert', () => ({
   showAlert: vi.fn(),
+  deferAlert: vi.fn(),
+  showDeferredAlerts: vi.fn(),
   ErrorAlert: () => h('div', { 'data-testid': 'error-alert' }),
 }));
 

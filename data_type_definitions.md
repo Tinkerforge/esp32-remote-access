@@ -37,6 +37,16 @@ key of the account shown in a tab are also held in frontend memory when needed.
 The service-worker cache survives worker restarts; it is not merely an in-memory
 variable. Logging out of an account clears its key.
 
+Storing a key requires a reservation (`secret-reservation/ACCOUNT_UUID` in the
+same cache) that the frontend requests before deriving the key. Deleting the
+account's key also deletes its reservation, so a write started before a logout
+is rejected and can not restore the key. The service worker answers every
+deletion and handles secret operations in the order it receives them. A
+deletion the service worker did not confirm is recorded in local storage
+(`pendingSecretCleanup`, containing only account UUIDs). Keys of these
+accounts are not used, and the deletion is retried on the next start and
+before the account signs in again.
+
 Account display names and email addresses are stored as ordinary database text.
 Per-user device names, notes, grouping names and authorization-token names are
 sealed to the account public key by the frontend/device; these ciphertexts use

@@ -28,24 +28,59 @@ const pendingResolvers = new Map<string, (response: Response) => void>();
 
 const SECRET_CACHE_NAME = 'secret-cache-v1';
 
+// Secret operations run one after another, so a deletion can not interleave with a write.
+let secretOperations: Promise<unknown> = Promise.resolve();
+
+function queueSecretOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = secretOperations.then(operation);
+    secretOperations = result.catch(() => undefined);
+    return result;
+}
+
 function secretCacheKey(accountId?: string) {
     return accountId ? `secret-key/${accountId}` : 'secret-key';
 }
 
-async function storeSecretKeyInCache(secretKey: string, accountId?: string): Promise<void> {
+// Deleting a secret also deletes the reservation of its account. This rejects writes
+// that were started before the deletion, even if the service worker restarted since.
+function reservationCacheKey(accountId: string) {
+    return `secret-reservation/${accountId}`;
+}
+
+async function cachedText(cache: Cache, key: string): Promise<string | null> {
+    const response = await cache.match(key);
+    return response ? await response.text() : null;
+}
+
+async function reserveSecretKey(accountId?: string): Promise<string> {
+    if (!accountId) {
+        throw new Error("Secrets can only be stored for an account");
+    }
     const cache = await caches.open(SECRET_CACHE_NAME);
-    const response = new Response(secretKey);
-    await cache.put(secretCacheKey(accountId), response);
+    const existing = await cachedText(cache, reservationCacheKey(accountId));
+    if (existing) {
+        return existing;
+    }
+    const reservation = crypto.randomUUID();
+    await cache.put(reservationCacheKey(accountId), new Response(reservation));
+    return reservation;
+}
+
+async function storeSecretKeyInCache(secretKey: string, accountId?: string, reservation?: string): Promise<void> {
+    if (!accountId) {
+        throw new Error("Secrets can only be stored for an account");
+    }
+    const cache = await caches.open(SECRET_CACHE_NAME);
+    if (!reservation || await cachedText(cache, reservationCacheKey(accountId)) !== reservation) {
+        throw new Error("The secret was deleted after the reservation");
+    }
+    await cache.put(secretCacheKey(accountId), new Response(secretKey));
 }
 
 async function getSecretKeyFromCache(accountId?: string): Promise<string | null> {
     try {
         const cache = await caches.open(SECRET_CACHE_NAME);
-        const response = await cache.match(secretCacheKey(accountId));
-        if (response) {
-            const secretKey = await response.text();
-            return secretKey;
-        }
+        return await cachedText(cache, secretCacheKey(accountId));
     } catch (e) {
         console.error('Service Worker: Failed to get secretKey from cache:', e);
     }
@@ -53,20 +88,33 @@ async function getSecretKeyFromCache(accountId?: string): Promise<string | null>
 }
 
 async function clearSecretKeyFromCache(accountId?: string): Promise<void> {
-    try {
-        const cache = await caches.open(SECRET_CACHE_NAME);
-        await cache.delete(secretCacheKey(accountId));
-    } catch (e) {
-        console.error('Service Worker: Failed to clear secretKey from cache:', e);
+    const cache = await caches.open(SECRET_CACHE_NAME);
+    if (accountId) {
+        await cache.delete(reservationCacheKey(accountId));
     }
+    await cache.delete(secretCacheKey(accountId));
 }
 
 async function clearAllSecretKeysFromCache(): Promise<void> {
+    await caches.delete(SECRET_CACHE_NAME);
+}
+
+async function answerSecretMessage(e: ExtendableMessageEvent, msg: Message, operation: () => Promise<Partial<Message>>) {
+    let answer: Partial<Message>;
     try {
-        await caches.delete(SECRET_CACHE_NAME);
-    } catch (e) {
-        console.error('Service Worker: Failed to clear secretKeys from cache:', e);
+        answer = await queueSecretOperation(operation);
+    } catch (error) {
+        console.error(`Service Worker: Failed to handle ${MessageType[msg.type]}:`, error);
+        answer = { data: `error: ${error instanceof Error ? error.message : String(error)}` };
     }
+    const responseMsg: Message = {
+        type: msg.type,
+        id: msg.id,
+        account_id: msg.account_id,
+        data: null,
+        ...answer,
+    };
+    e.source?.postMessage(responseMsg);
 }
 
 function isIframeMessage(e: ExtendableMessageEvent): boolean {
@@ -185,7 +233,7 @@ function handleFetch(event: FetchEvent) {
             });
             event.respondWith(promise);
         }
-    } else if (event.request.url.indexOf("/logout") !== -1) {
+    } else if (event.request.url.indexOf("/logout") !== -1 || event.request.url.indexOf("/end_session") !== -1) {
         accessTokenRefreshes.clear();
     }
 }
@@ -222,47 +270,36 @@ async function handleMessage(e: ExtendableMessageEvent) {
             break;
         }
 
-        case MessageType.StoreSecret: {
-            const accountId = msg.account_id;
-            try {
-                await storeSecretKeyInCache(msg.data as string, accountId);
-                const responseMsg: Message = {
-                    type: MessageType.StoreSecret,
-                    id: msg.id,
-                    account_id: accountId,
-                    data: "stored"
-                };
-                e.source?.postMessage(responseMsg);
-            } catch (error) {
-                const responseMsg: Message = {
-                    type: MessageType.StoreSecret,
-                    id: msg.id,
-                    account_id: accountId,
-                    data: `error: ${(error as Error).message}`
-                };
-                e.source?.postMessage(responseMsg);
-            }
+        case MessageType.ReserveSecret:
+            await answerSecretMessage(e, msg, async () => ({
+                data: "reserved",
+                reservation: await reserveSecretKey(msg.account_id),
+            }));
             break;
-        }
 
-        case MessageType.RequestSecret: {
-            const secretKey = await getSecretKeyFromCache(msg.account_id);
-            const responseMsg: Message = {
-                type: MessageType.RequestSecret,
-                id: msg.id,
-                account_id: msg.account_id,
-                data: secretKey
-            };
-            e.source?.postMessage(responseMsg);
+        case MessageType.StoreSecret:
+            await answerSecretMessage(e, msg, async () => {
+                await storeSecretKeyInCache(msg.data as string, msg.account_id, msg.reservation);
+                return { data: "stored" };
+            });
             break;
-        }
+
+        case MessageType.RequestSecret:
+            await answerSecretMessage(e, msg, async () => ({ data: await getSecretKeyFromCache(msg.account_id) }));
+            break;
 
         case MessageType.ClearSecret:
-            await clearSecretKeyFromCache(msg.account_id);
+            await answerSecretMessage(e, msg, async () => {
+                await clearSecretKeyFromCache(msg.account_id);
+                return { data: "cleared" };
+            });
             break;
 
         case MessageType.ClearAllSecrets:
-            await clearAllSecretKeysFromCache();
+            await answerSecretMessage(e, msg, async () => {
+                await clearAllSecretKeysFromCache();
+                return { data: "cleared" };
+            });
             break;
 
         default:
@@ -282,7 +319,7 @@ function swEventHandler(event: Event) {
             handleFetch(event as FetchEvent);
             break;
         case "message":
-            handleMessage(event as ExtendableMessageEvent);
+            (event as ExtendableMessageEvent).waitUntil(handleMessage(event as ExtendableMessageEvent));
             break;
     }
 }

@@ -71,10 +71,21 @@ function triggerSWMessage(msg: Message) {
   swListener?.({ data: msg } as MessageEvent);
 }
 
+// Answers deletions and reservations like the service worker does.
+function answerSecretManagement(msg: Message) {
+  if (msg.type === MessageType.ClearSecret || msg.type === MessageType.ClearAllSecrets) {
+    triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'cleared' });
+  } else if (msg.type === MessageType.ReserveSecret) {
+    triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'reserved', reservation: 'reservation' });
+  }
+}
+
 function serviceWorkerWithSecret(secret: string | null | undefined) {
   const postMessage = vi.fn((msg: Message) => {
     if (msg.type === MessageType.RequestSecret && secret !== undefined) {
       triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, account_id: msg.account_id, data: secret });
+    } else if (secret !== undefined) {
+      answerSecretManagement(msg);
     }
   });
   withServiceWorker(postMessage);
@@ -114,6 +125,10 @@ describe('utils', () => {
     accountsMock.accounts.value = [];
     accountsMock.stored = [];
     window.localStorage.clear();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (navigator as any).locks = {
+      request: vi.fn((_name: string, cb: () => Promise<unknown>) => cb()),
+    };
   });
 
   describe('generate_random_bytes', () => {
@@ -155,8 +170,8 @@ describe('utils', () => {
         }
       });
       withServiceWorker(postMessage);
-      await utils.storeSecretKeyInServiceWorker('account-1', 'abc');
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.StoreSecret, id: expect.any(String), account_id: 'account-1', data: 'abc' });
+      await utils.storeSecretKeyInServiceWorker('account-1', 'abc', 'reservation');
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.StoreSecret, id: expect.any(String), account_id: 'account-1', reservation: 'reservation', data: 'abc' });
     });
 
     it('rejects when the service worker fails to store the secret', async () => {
@@ -164,7 +179,7 @@ describe('utils', () => {
         triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: "error: full" });
       });
       withServiceWorker(postMessage);
-      await expect(utils.storeSecretKeyInServiceWorker('account-1', 'abc')).rejects.toMatch(/full/);
+      await expect(utils.storeSecretKeyInServiceWorker('account-1', 'abc', 'reservation')).rejects.toMatch(/full/);
     });
 
     it('requests the secret of an account and ignores unrelated responses', async () => {
@@ -190,18 +205,102 @@ describe('utils', () => {
       expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
     });
 
-    it('clears the secret of an account via service worker', async () => {
-      const postMessage = vi.fn();
-      withServiceWorker(postMessage);
-      await utils.clearSecretKeyFromServiceWorker('account-1');
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: 'account-1', data: null });
+    it('reserves storing the secret of an account', async () => {
+      const postMessage = serviceWorkerWithSecret(null);
+      expect(await utils.reserveSecretKeyStorage('account-1')).toBe('reservation');
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ReserveSecret, id: expect.any(String), account_id: 'account-1', data: null });
+      expect(navigator.locks.request).toHaveBeenCalledWith('secretCleanup', expect.any(Function));
     });
 
-    it('clears all secrets via service worker', async () => {
-      const postMessage = vi.fn();
-      withServiceWorker(postMessage);
+    it('clears the secret of an account once the service worker confirms it', async () => {
+      const postMessage = serviceWorkerWithSecret(null);
+      await utils.clearSecretKeyFromServiceWorker('account-1');
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: 'account-1', data: null });
+      expect(navigator.locks.request).toHaveBeenCalledWith('secretCleanup', expect.any(Function));
+      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+    });
+
+    it('clears all secrets once the service worker confirms it', async () => {
+      const postMessage = serviceWorkerWithSecret(null);
       await utils.clearAllSecretKeysFromServiceWorker();
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearAllSecrets, data: null });
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearAllSecrets, id: expect.any(String), data: null });
+      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+    });
+
+    it('keeps a failed deletion pending and does not return its secret', async () => {
+      silenceConsole();
+      let failing = true;
+      const postMessage = vi.fn((msg: Message) => {
+        if (msg.type === MessageType.ClearSecret) {
+          triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: failing ? 'error: broken' : 'cleared' });
+        } else if (msg.type === MessageType.RequestSecret) {
+          triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: `${msg.account_id}-key` });
+        }
+      });
+      withServiceWorker(postMessage);
+
+      await expect(utils.clearSecretKeyFromServiceWorker('account-1')).rejects.toMatch(/broken/);
+      expect(postMessage.mock.calls.filter(([msg]) => msg.type === MessageType.ClearSecret)).toHaveLength(3);
+      expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
+      expect(await utils.getSecretKeyFromServiceWorker('account-2')).toBe('account-2-key');
+
+      failing = false;
+      await utils.retryPendingSecretCleanup();
+      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+      expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBe('account-1-key');
+    });
+
+    it('rejects when the service worker does not confirm the deletion', async () => {
+      vi.useFakeTimers();
+      silenceConsole();
+      withServiceWorker(vi.fn());
+
+      const clear = utils.clearAllSecretKeysFromServiceWorker();
+      const result = expect(clear).rejects.toMatch(/Timeout/);
+      await vi.advanceTimersByTimeAsync(3 * 5000);
+      await result;
+      vi.useRealTimers();
+      expect(JSON.parse(window.localStorage.getItem('pendingSecretCleanup')!)).toMatchObject({ all: true });
+      expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
+    });
+
+    it('finishes a pending deletion before reserving the secret of the account', async () => {
+      window.localStorage.setItem('pendingSecretCleanup', JSON.stringify({ all: false, legacy: false, accounts: ['account-1'] }));
+      const postMessage = serviceWorkerWithSecret(null);
+
+      await utils.reserveSecretKeyStorage('account-1');
+      const types = postMessage.mock.calls.map(([msg]) => msg.type);
+      expect(types).toEqual([MessageType.ClearSecret, MessageType.ReserveSecret]);
+      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+    });
+
+    it('does not reserve while an earlier deletion still fails', async () => {
+      silenceConsole();
+      window.localStorage.setItem('pendingSecretCleanup', JSON.stringify({ all: true, legacy: false, accounts: [] }));
+      const postMessage = vi.fn((msg: Message) => {
+        triggerSWMessage({ type: msg.type, id: msg.id, data: 'error: broken' });
+      });
+      withServiceWorker(postMessage);
+
+      await expect(utils.reserveSecretKeyStorage('account-1')).rejects.toMatch(/broken/);
+      expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ReserveSecret }));
+    });
+  });
+
+  describe('endAccountSession', () => {
+    it('ends the session with the refresh cookie only', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
+      expect(await utils.endAccountSession('account-1')).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledWith('/api/accounts/account-1/auth/end_session', { method: 'POST', credentials: 'same-origin' });
+      expect(navigator.locks.request).toHaveBeenCalledWith('refreshLock:account-1', expect.any(Function));
+    });
+
+    it('reports a session that could not be ended', async () => {
+      silenceConsole();
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 500 }));
+      expect(await utils.endAccountSession('account-1')).toBe(false);
+      vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('offline'));
+      expect(await utils.endAccountSession('account-1')).toBe(false);
     });
   });
 
@@ -225,10 +324,6 @@ describe('utils', () => {
     beforeEach(async () => {
       window.history.replaceState(null, '', '/');
       accountsMock.activeAccount = accountOne;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (navigator as any).locks = {
-        request: vi.fn((_name: string, cb: () => Promise<unknown>) => cb()),
-      };
       const navbar = await import('../components/Navbar');
       logoutSpy = vi.spyOn(navbar, 'logout').mockImplementation(async () => { /* no-op */ }) as unknown as ReturnType<typeof vi.fn>;
     });
@@ -265,18 +360,18 @@ describe('utils', () => {
     });
 
     it('marks the account as expired and leaves it on refresh failure', async () => {
-      const postMessage = serviceWorkerWithSecret(undefined);
+      const postMessage = serviceWorkerWithSecret(null);
       accountsMock.accounts.value = [accountOne, accountTwo];
       refreshResponds(() => ({ error: 'unauthorized', response: { status: 401 } }));
 
       await utils.refresh_access_token();
       expect(expireAccount).toHaveBeenCalledWith('account-1');
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: 'account-1', data: null });
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: 'account-1', data: null });
       expect(switchAccount).toHaveBeenCalledWith('account-2');
     });
 
     it('shows the login page on refresh failure when no other account is usable', async () => {
-      serviceWorkerWithSecret(undefined);
+      serviceWorkerWithSecret(null);
       accountsMock.accounts.value = [accountOne, { ...accountTwo, expired: true }];
       utils.loggedIn.value = utils.AppState.Loading;
       refreshResponds(() => ({ error: 'unauthorized', response: { status: 401 } }));
@@ -348,6 +443,8 @@ describe('utils', () => {
             triggerSWMessage({ type: MessageType.RequestSecret, id: msg.id, data: msg.account_id ? null : 'legacy-key' });
           } else if (msg.type === MessageType.StoreSecret) {
             triggerSWMessage({ type: MessageType.StoreSecret, id: msg.id, data: storeResult });
+          } else {
+            answerSecretManagement(msg);
           }
         });
       }
@@ -378,8 +475,8 @@ describe('utils', () => {
 
         expect(utils.publicClient.POST).toHaveBeenCalledWith('/auth/migrate_session', { credentials: 'same-origin' });
         expect((fetchSpy.mock.calls[0][0] as Request).url).toContain('/api/accounts/migrated-id/user/me');
-        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', data: 'legacy-key' }));
-        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: undefined, data: null });
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', reservation: 'reservation', data: 'legacy-key' }));
+        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: undefined, data: null });
         expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
         expect(window.localStorage.getItem('loginSalt')).toBeNull();
         expect(window.localStorage.getItem('migratedLegacyAccount')).toBeNull();
@@ -458,7 +555,7 @@ describe('utils', () => {
         await utils.refresh_access_token();
 
         expect(window.localStorage.getItem('loginSalt')).toBeNull();
-        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: undefined, data: null });
+        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: undefined, data: null });
         expect(addAccount).not.toHaveBeenCalled();
         expect(utils.loggedIn.value).toBe(utils.AppState.LoggedOut);
       });
@@ -471,7 +568,7 @@ describe('utils', () => {
 
         expect(utils.publicClient.POST).not.toHaveBeenCalled();
         expect(window.localStorage.getItem('loginSalt')).toBeNull();
-        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, account_id: undefined, data: null });
+        expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: undefined, data: null });
         expect(addAccount).not.toHaveBeenCalled();
       });
 

@@ -19,6 +19,7 @@
 
 use actix_web::web::{self, ServiceConfig};
 
+pub mod end_session;
 pub mod generate_salt;
 pub mod get_login_salt;
 pub mod jwt_refresh;

@@ -1,7 +1,7 @@
 import { Component } from "preact";
 import Button from "react-bootstrap/Button";
 import Form from "react-bootstrap/Form";
-import { clearLegacySession, createAccountClient, publicClient, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user } from "../utils";
+import { clearLegacySession, createAccountClient, publicClient, reserveSecretKeyStorage, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user } from "../utils";
 import { showAlert } from "./Alert";
 import { Modal } from "react-bootstrap";
 import { useTranslation } from "react-i18next";
@@ -77,6 +77,14 @@ export class Login extends Component<LoginProps, LoginState> {
             return;
         }
 
+        const reservation = await reserveSecretKeyStorage(session.id).catch((e: unknown) => {
+            showAlert(String(e), "danger");
+            return null;
+        });
+        if (!reservation) {
+            return;
+        }
+
         const accountClient = createAccountClient(session.id);
         const {data, response: secretResponse, error: secretError} = await accountClient.GET("/user/get_secret", {credentials: "same-origin"});
         if (200 !== secretResponse.status || !data) {
@@ -90,7 +98,12 @@ export class Login extends Component<LoginProps, LoginState> {
 
         const {data: user} = await accountClient.GET("/user/me", {credentials: "same-origin"});
 
-        await storeSecretKeyInServiceWorker(session.id, encoded_key);
+        try {
+            await storeSecretKeyInServiceWorker(session.id, encoded_key, reservation);
+        } catch (e) {
+            showAlert(String(e), "danger");
+            return;
+        }
         await clearLegacySession();
         addAccount({
             id: session.id,

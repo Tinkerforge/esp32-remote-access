@@ -85,6 +85,7 @@ async fn main() {
             routes::auth::verify::verify,
             routes::auth::generate_salt::generate_salt,
             routes::auth::jwt_refresh::jwt_refresh,
+            routes::auth::end_session::end_session,
             routes::auth::get_login_salt::get_login_salt,
             routes::auth::recovery::recovery,
             routes::auth::start_recovery::start_recovery,

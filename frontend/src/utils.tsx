@@ -127,19 +127,34 @@ async function refreshAccountSession(client: typeof fetchClient, accountId: stri
     if (resp.error && resp.response.status !== 502) {
         failedAccounts.add(accountId);
         expireAccount(accountId);
-        await clearSecretKeyFromServiceWorker(accountId);
+        await clearSecretKeyFromServiceWorker(accountId).catch((e: unknown) => console.error("Failed to remove the secret key of an expired account:", e));
     }
     return resp;
 }
 
+// End the refresh session of an account in this browser. Returns false if the server
+// could not confirm it. Only the refresh cookie is used, so the session is not renewed.
+export async function endAccountSession(accountId: string): Promise<boolean> {
+    try {
+        const response = await window.navigator.locks.request(`refreshLock:${accountId}`, () =>
+            fetch(`${accountApiBase(accountId)}/auth/end_session`, {method: "POST", credentials: "same-origin"}));
+        return response.ok;
+    } catch (e) {
+        console.error("Failed to end the session of an account:", e);
+        return false;
+    }
+}
+
 // Show another logged in account or the login page if there is none.
+// Returns true if the page is replaced by another account.
 export function leaveAccount() {
     const next = accounts.value.find((account) => account.id !== activeAccount?.id && !account.expired);
     if (next) {
         switchAccount(next.id);
-    } else {
-        loggedIn.value = AppState.LoggedOut;
+        return true;
     }
+    loggedIn.value = AppState.LoggedOut;
+    return false;
 }
 
 const LEGACY_LOGIN_SALT_KEY = "loginSalt";
@@ -151,7 +166,7 @@ const SERVICE_WORKER_UPDATE_TIMEOUT = 10000;
 export async function clearLegacySession() {
     localStorage.removeItem(LEGACY_LOGIN_SALT_KEY);
     localStorage.removeItem(MIGRATED_ACCOUNT_KEY);
-    await clearSecretKeyFromServiceWorker();
+    await clearSecretKeyFromServiceWorker().catch((e: unknown) => console.error("Failed to remove the legacy secret key:", e));
 }
 
 // After a server upgrade the page can be newer than the active service worker, which
@@ -222,8 +237,9 @@ async function migrateLegacySession(): Promise<boolean> {
             localStorage.setItem(MIGRATED_ACCOUNT_KEY, accountId);
         }
 
+        const reservation = await reserveSecretKeyStorage(accountId);
         const {data: user} = await createAccountClient(accountId).GET("/user/me", {credentials: "same-origin"});
-        await storeSecretKeyInServiceWorker(accountId, secretKey);
+        await storeSecretKeyInServiceWorker(accountId, secretKey, reservation);
         addAccount({id: accountId, email: user?.email ?? "", loginSalt});
         await clearLegacySession();
         migratedAccount = accountId;
@@ -242,6 +258,7 @@ export async function refresh_access_token() {
         return;
     }
 
+    retryPendingSecretCleanup();
     try {
         if (await migrateLegacySession()) {
             return;
@@ -292,128 +309,212 @@ export async function refresh_access_token() {
 export let secret: Uint8Array | null = null;
 export let pub_key: Uint8Array | null = null;
 
-const storeSecretKeyPromises = new Map<string, Promise<void>>();
-export async function storeSecretKeyInServiceWorker(accountId: string, secretKey: string): Promise<void> {
-    const pending = storeSecretKeyPromises.get(accountId);
-    if (pending) {
-        return pending;
-    }
+const SERVICE_WORKER_TIMEOUT = 5000;
 
-    const promise = new Promise<void>(async (resolve, reject) => {
+interface ServiceWorkerRequestOptions {
+    // While the native app sleeps the answer can arrive late, so keep listening for it.
+    waitWhileAppSleeps?: boolean,
+    onTimeout?: () => void,
+}
+
+function requestFromServiceWorker(request: Omit<Message, "id">, options: ServiceWorkerRequestOptions = {}): Promise<Message> {
+    return new Promise<Message>(async (resolve, reject) => {
         // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
         //  null for an entire browser session
-        const controller = await navigator.serviceWorker.ready;
+        const registration = await navigator.serviceWorker.ready;
         const id = crypto.randomUUID();
 
         const timeout = setTimeout(() => {
-            console.error("Service Worker: Failed to store secretKey within timeout. Retrying...");
-            navigator.serviceWorker.removeEventListener('message', handleMessage);
-            storeSecretKeyPromises.delete(accountId);
-            reject("Timeout waiting for storing secretKey in Service Worker");
-        }, 5000);
+            console.error(`Service Worker: No answer to ${MessageType[request.type]} within timeout.`);
+            options.onTimeout?.();
+            if (!options.waitWhileAppSleeps || !appSleeps || !Median.isNativeApp()) {
+                navigator.serviceWorker.removeEventListener('message', handleMessage);
+                reject(`Timeout waiting for the Service Worker to answer ${MessageType[request.type]}`);
+            }
+        }, SERVICE_WORKER_TIMEOUT);
 
         const handleMessage = (event: MessageEvent) => {
             const msg = event.data as Message;
-            if (msg.type === MessageType.StoreSecret && msg.id === id) {
+            if (msg.type === request.type && msg.id === id) {
                 clearTimeout(timeout);
                 navigator.serviceWorker.removeEventListener('message', handleMessage);
-                storeSecretKeyPromises.delete(accountId);
-                if (msg.data !== "stored") {
-                    reject(`Failed to store secretKey in Service Worker: ${msg.data}`);
-                    return;
-                }
-                resolve();
+                resolve(msg);
             }
         };
 
         navigator.serviceWorker.addEventListener('message', handleMessage);
-
-        const msg: Message = {
-            type: MessageType.StoreSecret,
-            id,
-            account_id: accountId,
-            data: secretKey,
-        };
-        controller.active?.postMessage(msg);
+        registration.active?.postMessage({...request, id});
     });
-    storeSecretKeyPromises.set(accountId, promise);
+}
 
-    return promise;
+const SECRET_CLEANUP_LOCK = "secretCleanup";
+const PENDING_SECRET_CLEANUP_KEY = "pendingSecretCleanup";
+const SECRET_CLEANUP_ATTEMPTS = 3;
+
+// Deletions that were not confirmed yet. Their keys are not used until a retry succeeds.
+interface PendingSecretCleanup {
+    all: boolean,
+    legacy: boolean,
+    accounts: string[],
+}
+
+function loadPendingSecretCleanup(): PendingSecretCleanup {
+    try {
+        const stored = JSON.parse(localStorage.getItem(PENDING_SECRET_CLEANUP_KEY) ?? "{}") as Partial<PendingSecretCleanup>;
+        return {
+            all: stored.all === true,
+            legacy: stored.legacy === true,
+            accounts: Array.isArray(stored.accounts) ? stored.accounts.filter((id) => typeof id === "string") : [],
+        };
+    } catch {
+        return {all: true, legacy: false, accounts: []};
+    }
+}
+
+function storePendingSecretCleanup(pending: PendingSecretCleanup) {
+    if (pending.all || pending.legacy || pending.accounts.length > 0) {
+        localStorage.setItem(PENDING_SECRET_CLEANUP_KEY, JSON.stringify(pending));
+    } else {
+        localStorage.removeItem(PENDING_SECRET_CLEANUP_KEY);
+    }
+}
+
+function setSecretCleanupPending(accountId: string | undefined, isPending: boolean) {
+    const pending = loadPendingSecretCleanup();
+    if (accountId === undefined) {
+        pending.legacy = isPending;
+    } else {
+        pending.accounts = pending.accounts.filter((id) => id !== accountId);
+        if (isPending) {
+            pending.accounts.push(accountId);
+        }
+    }
+    storePendingSecretCleanup(pending);
+}
+
+function isSecretCleanupPending(accountId?: string) {
+    const pending = loadPendingSecretCleanup();
+    return pending.all || (accountId === undefined ? pending.legacy : pending.accounts.includes(accountId));
+}
+
+async function deleteSecretsInServiceWorker(request: Omit<Message, "id">) {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < SECRET_CLEANUP_ATTEMPTS; attempt++) {
+        try {
+            const response = await requestFromServiceWorker(request);
+            if (response.data === "cleared") {
+                return;
+            }
+            lastError = response.data;
+        } catch (e) {
+            lastError = e;
+        }
+    }
+    throw `Failed to clear secretKey in Service Worker: ${lastError}`;
+}
+
+// Callers must hold SECRET_CLEANUP_LOCK.
+async function clearSecretKeyLocked(accountId?: string) {
+    setSecretCleanupPending(accountId, true);
+    await deleteSecretsInServiceWorker({type: MessageType.ClearSecret, account_id: accountId, data: null});
+    setSecretCleanupPending(accountId, false);
+}
+
+// Callers must hold SECRET_CLEANUP_LOCK.
+async function clearAllSecretKeysLocked() {
+    storePendingSecretCleanup({...loadPendingSecretCleanup(), all: true});
+    await deleteSecretsInServiceWorker({type: MessageType.ClearAllSecrets, data: null});
+    storePendingSecretCleanup({all: false, legacy: false, accounts: []});
+}
+
+// Without an account the key from before multi-account support is removed.
+// Rejects if the deletion could not be confirmed. The deletion is then retried by retryPendingSecretCleanup.
+export async function clearSecretKeyFromServiceWorker(accountId?: string): Promise<void> {
+    await navigator.locks.request(SECRET_CLEANUP_LOCK, () => clearSecretKeyLocked(accountId));
+}
+
+export async function clearAllSecretKeysFromServiceWorker(): Promise<void> {
+    await navigator.locks.request(SECRET_CLEANUP_LOCK, () => clearAllSecretKeysLocked());
+}
+
+export async function retryPendingSecretCleanup() {
+    if (!localStorage.getItem(PENDING_SECRET_CLEANUP_KEY)) {
+        return;
+    }
+    try {
+        await navigator.locks.request(SECRET_CLEANUP_LOCK, async () => {
+            const pending = loadPendingSecretCleanup();
+            if (pending.all) {
+                await clearAllSecretKeysLocked();
+                return;
+            }
+            if (pending.legacy) {
+                await clearSecretKeyLocked();
+            }
+            for (const accountId of pending.accounts) {
+                await clearSecretKeyLocked(accountId);
+            }
+        });
+    } catch (e) {
+        console.error("Failed to retry removing secret keys:", e);
+    }
+}
+
+// Deleting the secret of the account invalidates the returned reservation,
+// so a write that was started before can not restore a deleted key.
+export async function reserveSecretKeyStorage(accountId: string): Promise<string> {
+    return await navigator.locks.request(SECRET_CLEANUP_LOCK, async () => {
+        const pending = loadPendingSecretCleanup();
+        if (pending.all) {
+            await clearAllSecretKeysLocked();
+        } else if (pending.accounts.includes(accountId)) {
+            await clearSecretKeyLocked(accountId);
+        }
+
+        const response = await requestFromServiceWorker({type: MessageType.ReserveSecret, account_id: accountId, data: null});
+        if (response.data !== "reserved" || !response.reservation) {
+            throw `Failed to reserve secretKey storage in Service Worker: ${response.data}`;
+        }
+        return response.reservation;
+    });
+}
+
+export async function storeSecretKeyInServiceWorker(accountId: string, secretKey: string, reservation: string): Promise<void> {
+    const response = await requestFromServiceWorker({
+        type: MessageType.StoreSecret,
+        account_id: accountId,
+        reservation,
+        data: secretKey,
+    });
+    if (response.data !== "stored") {
+        throw `Failed to store secretKey in Service Worker: ${response.data}`;
+    }
 }
 
 const secretKeyPromises = new Map<string | undefined, Promise<string | null>>();
 // Without an account the key from before multi-account support is returned.
 export async function getSecretKeyFromServiceWorker(accountId?: string): Promise<string | null> {
+    if (isSecretCleanupPending(accountId)) {
+        return null;
+    }
     const pending = secretKeyPromises.get(accountId);
     if (pending) {
         return pending;
     }
 
-    const promise = new Promise<string | null>(async (resolve, reject) => {
-        // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
-        //  null for an entire browser session
-        const controller = await navigator.serviceWorker.ready;
-        const id = crypto.randomUUID();
-
-        const forgetPromise = () => {
-            if (secretKeyPromises.get(accountId) === promise) {
-                secretKeyPromises.delete(accountId);
-            }
-        };
-
-        const timeout = setTimeout(async () => {
-            console.error("Service Worker: Failed to get secretKey within timeout.");
-            forgetPromise();
-            // While the native app sleeps the answer can arrive late, so keep listening for it.
-            if (!appSleeps || !Median.isNativeApp()) {
-                navigator.serviceWorker.removeEventListener('message', handleMessage);
-                reject("Timeout waiting for secretKey from Service Worker");
-            }
-        }, 5000);
-
-        const handleMessage = (event: MessageEvent) => {
-            const msg = event.data as Message;
-            if (msg.type === MessageType.RequestSecret && msg.id === id) {
-                clearTimeout(timeout);
-                navigator.serviceWorker.removeEventListener('message', handleMessage);
-                forgetPromise();
-                resolve(msg.data as string | null);
-            }
-        };
-
-        navigator.serviceWorker.addEventListener('message', handleMessage);
-
-        const requestMsg: Message = {
-            type: MessageType.RequestSecret,
-            id,
-            account_id: accountId,
-            data: null
-        };
-        controller.active?.postMessage(requestMsg);
-    });
+    const forgetPromise = () => {
+        if (secretKeyPromises.get(accountId) === promise) {
+            secretKeyPromises.delete(accountId);
+        }
+    };
+    const promise = requestFromServiceWorker(
+        {type: MessageType.RequestSecret, account_id: accountId, data: null},
+        {waitWhileAppSleeps: true, onTimeout: forgetPromise},
+    ).then((msg) => isSecretCleanupPending(accountId) ? null : msg.data as string | null)
+        .finally(forgetPromise);
     secretKeyPromises.set(accountId, promise);
 
     return promise;
-}
-
-// Without an account the key from before multi-account support is removed.
-export async function clearSecretKeyFromServiceWorker(accountId?: string): Promise<void> {
-    const controller = await navigator.serviceWorker.ready;
-    const msg: Message = {
-        type: MessageType.ClearSecret,
-        account_id: accountId,
-        data: null
-    };
-    controller.active?.postMessage(msg);
-}
-
-export async function clearAllSecretKeysFromServiceWorker(): Promise<void> {
-    const controller = await navigator.serviceWorker.ready;
-    const msg: Message = {
-        type: MessageType.ClearAllSecrets,
-        data: null
-    };
-    controller.active?.postMessage(msg);
 }
 
 export async function get_decrypted_secret() {

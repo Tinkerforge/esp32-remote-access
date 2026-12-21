@@ -55,7 +55,11 @@ fn configure_account(cfg: &mut web::ServiceConfig) {
     cfg.configure(user::configure);
     cfg.configure(charger::configure_authenticated);
     cfg.configure(grouping::configure);
-    cfg.service(scope("/auth").service(auth::jwt_refresh::jwt_refresh));
+    cfg.service(
+        scope("/auth")
+            .service(auth::jwt_refresh::jwt_refresh)
+            .service(auth::end_session::end_session),
+    );
     cfg.configure(configure_relay);
 }
 

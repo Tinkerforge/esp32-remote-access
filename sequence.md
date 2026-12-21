@@ -59,8 +59,9 @@ sequenceDiagram
     Backend-->>Browser: Account UUID, account-scoped access and refresh cookies
     Browser->>Backend: GET /api/accounts/UUID/user/get_secret
     Backend-->>Browser: Encrypted secret, secret_salt, secret_nonce
+    Browser->>SW: Reserve storing the secret key of the account
     Note over Browser: Derive secret_key from password and secret_salt
-    Browser->>SW: Store Base64 secret_key for the account in Cache Storage
+    Browser->>SW: Store Base64 secret_key with the reservation in Cache Storage
     Note over Browser: Add the account with its login salt to local storage<br/>Reload the page with the new account selected
     Note over Browser: Decrypt account secret when needed<br/>Derive its public key locally
 ```
@@ -105,15 +106,22 @@ sequenceDiagram
     else Token/session is invalid
         Backend-->>Browser: Error response and cookie removals
     end
-    Browser->>Backend: GET /api/accounts/UUID/user/logout?logout_all=false (access JWT required)
-    Backend->>DB: Delete current refresh record if supplied
+    Browser->>Backend: POST /api/accounts/UUID/auth/end_session with account_refresh_token
+    Backend->>DB: Delete the refresh record if it belongs to the account
     Backend-->>Browser: Expire both cookies
-    Note over Browser: Clear the account's secret-key cache entry and frontend secret<br/>Remove the account and notify other tabs<br/>Show another logged in account or the login page
+    Browser->>SW: Clear the account's secret key
+    SW-->>Browser: Confirm the deletion
+    Note over Browser: Clear the frontend secret<br/>Remove the account and notify other tabs<br/>Show another logged in account or the login page
 ```
 
-`logout_all=true` deletes all refresh records for the user. Access JWTs are
-validated without a session-table lookup, so deleting refresh records alone does
-not immediately revoke already issued access JWTs on other clients.
+Ending the session needs no access JWT, so an account whose access cookie
+expired is not signed in again to log out. The frontend removes the account
+locally even if the server or the service worker fails, and reports both
+problems separately. "Logout from all sessions" uses
+`GET /api/accounts/UUID/user/logout?logout_all=true`, which deletes all refresh
+records for the user. Access JWTs are validated without a session-table lookup,
+so deleting refresh records alone does not immediately revoke already issued
+access JWTs on other clients.
 
 The frontend refreshes the session of the account shown in a tab at a
 randomized interval of 3–5 minutes and retries API requests after a 401. Browser

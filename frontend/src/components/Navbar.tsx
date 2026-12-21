@@ -1,6 +1,6 @@
 import { useLocation } from "preact-iso";
 import Nav from "react-bootstrap/Nav";
-import { AppState, fetchClient, FRONTEND_URL, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, leaveAccount } from "../utils";
+import { AppState, fetchClient, FRONTEND_URL, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, leaveAccount } from "../utils";
 import { useTranslation } from "react-i18next";
 import { Navbar } from "react-bootstrap";
 import Median from "median-js-bridge";
@@ -9,40 +9,72 @@ import { useEffect, useState } from "preact/hooks";
 import { Key, Server } from "react-feather";
 import { signal } from "@preact/signals";
 import logo from "logo";
-import { showAlert } from "./Alert";
-import { accountApiBase, accounts, activeAccount, removeAccount, removeAllAccounts, updateAccount } from "../accounts";
+import { deferAlert, showAlert } from "./Alert";
+import { accounts, activeAccount, removeAccount, removeAllAccounts, updateAccount } from "../accounts";
 import { AccountMenu, ADD_ACCOUNT_QUERY_PARAM } from "./AccountSwitcher";
 
 export const connected = signal(false);
 const accountEmail = signal("");
 
 export async function logout(logout_all: boolean) {
-        const { error } = await fetchClient.GET("/user/logout", {params: {query: {logout_all}}, credentials: "same-origin"});
-
-        if (logout_all && error) {
-            showAlert(error, "danger");
-            return;
-        }
-
-        resetSecret();
-        if (activeAccount) {
-            await clearSecretKeyFromServiceWorker(activeAccount.id);
-            removeAccount(activeAccount.id);
-        }
-
+    const account = activeAccount;
+    resetSecret();
+    if (!account) {
         leaveAccount();
+        return;
     }
 
+    const sessionEnded = await endSessions(account.id, logout_all);
+    const secretCleared = await clearSecretKeyFromServiceWorker(account.id).then(() => true, (e: unknown) => {
+        console.error("Failed to remove the secret key of the account:", e);
+        return false;
+    });
+    removeAccount(account.id);
+
+    reportLogoutProblems(sessionEnded, secretCleared, leaveAccount());
+}
+
+async function endSessions(accountId: string, logout_all: boolean) {
+    if (!logout_all) {
+        return await endAccountSession(accountId);
+    }
+
+    try {
+        const { error } = await fetchClient.GET("/user/logout", {params: {query: {logout_all}}, credentials: "same-origin"});
+        if (!error) {
+            return true;
+        }
+    } catch (e) {
+        console.error("Failed to end all sessions of the account:", e);
+    }
+    await endAccountSession(accountId);
+    return false;
+}
+
+function reportLogoutProblems(sessionEnded: boolean, secretCleared: boolean, leavingPage: boolean) {
+    const report = leavingPage ? deferAlert : showAlert;
+    if (!sessionEnded) {
+        report(i18n.t("navbar.logout_session_failed"), "warning");
+    }
+    if (!secretCleared) {
+        report(i18n.t("navbar.logout_secret_failed"), "danger");
+    }
+}
+
 export async function logoutAllAccounts() {
-    // Plain fetch skips the 401 refresh, which could switch to another account before all are logged out.
-    await Promise.allSettled(accounts.value
+    const results = await Promise.all(accounts.value
         .filter((account) => !account.expired)
-        .map((account) => fetch(`${accountApiBase(account.id)}/user/logout?logout_all=false`, {credentials: "same-origin"})));
+        .map((account) => endAccountSession(account.id)));
 
     resetSecret();
-    await clearAllSecretKeysFromServiceWorker();
+    const secretCleared = await clearAllSecretKeysFromServiceWorker().then(() => true, (e: unknown) => {
+        console.error("Failed to remove the secret keys:", e);
+        return false;
+    });
     removeAllAccounts();
     loggedIn.value = AppState.LoggedOut;
+
+    reportLogoutProblems(results.every(Boolean), secretCleared, false);
 }
 
 export function setAppNavigation() {

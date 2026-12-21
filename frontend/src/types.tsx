@@ -9,6 +9,7 @@ export enum MessageType {
     RequestSecret,
     ClearSecret,
     ClearAllSecrets,
+    ReserveSecret,
 }
 
 export interface Message {
@@ -17,6 +18,8 @@ export interface Message {
     account_id?: string,
     type: MessageType,
     id?: string,
+    // Storing a secret requires a reservation that has not been invalidated by a deletion since.
+    reservation?: string,
     data: FetchMessage | ResponseMessage | SetupMessage | ErrorMessage | Uint8Array | string | null
 }
 

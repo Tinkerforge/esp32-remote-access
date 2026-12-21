@@ -29,7 +29,7 @@ import Row from "react-bootstrap/Row";
 import Card from "react-bootstrap/Card";
 import Tabs from "react-bootstrap/Tabs";
 import Tab from "react-bootstrap/Tab";
-import { ErrorAlert, showAlert } from './components/Alert.js';
+import { ErrorAlert, showAlert, showDeferredAlerts } from './components/Alert.js';
 import { isDebugMode, is_warp_app, refresh_access_token } from './utils';
 import { AppState, loggedIn } from './utils.js';
 import { Col, Form, Spinner } from 'react-bootstrap';
@@ -154,6 +154,7 @@ export function App() {
             window.parent.postMessage(errorMessage, "*");
             return;
         }
+        showDeferredAlerts();
         refresh_access_token();
         startVersionChecking(10);
     }, []);

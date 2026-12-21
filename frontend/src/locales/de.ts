@@ -173,7 +173,9 @@ export const de ={
         "add_account": "Konto hinzufügen",
         "logout_all_accounts": "Aus allen Konten ausloggen",
         "sign_in_again": "Erneut anmelden",
-        "switch_to": "Zu {{email}} wechseln"
+        "switch_to": "Zu {{email}} wechseln",
+        "logout_session_failed": "Die Sitzung konnte auf dem Server nicht beendet werden. Sie bleibt gültig, bis sie abläuft.",
+        "logout_secret_failed": "Der gespeicherte Schlüssel konnte nicht aus diesem Browser entfernt werden. Das Entfernen wird automatisch erneut versucht."
     },
     "register": {
         "register": "Registrieren",

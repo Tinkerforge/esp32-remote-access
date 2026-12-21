@@ -168,9 +168,33 @@ describe('Login Component', () => {
     });
     expect(mockUtils.createAccountClient).toHaveBeenCalledWith('account-id');
     expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2);
-    expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('account-id', 'encoded');
+    expect(mockUtils.reserveSecretKeyStorage).toHaveBeenCalledWith('account-id');
+    expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('account-id', 'encoded', 'reservation');
     expect(mockUtils.clearLegacySession).toHaveBeenCalled();
     expect(addAccount).toHaveBeenCalledWith({ id: 'account-id', email: 'user@example.com', loginSalt: 'encoded' });
+  });
+
+  it('does not add the account when the secret storage can not be reserved', async () => {
+    mockUtils.reserveSecretKeyStorage.mockRejectedValueOnce('still pending');
+    fillAndSubmit();
+
+    await waitFor(() => {
+      expect(mockAlert.showAlert).toHaveBeenCalledWith('still pending', 'danger');
+    });
+    expect(mockUtils.storeSecretKeyInServiceWorker).not.toHaveBeenCalled();
+    expect(addAccount).not.toHaveBeenCalled();
+    expect(switchAccount).not.toHaveBeenCalled();
+  });
+
+  it('does not add the account when storing the secret fails', async () => {
+    mockUtils.storeSecretKeyInServiceWorker.mockRejectedValueOnce('invalidated');
+    fillAndSubmit();
+
+    await waitFor(() => {
+      expect(mockAlert.showAlert).toHaveBeenCalledWith('invalidated', 'danger');
+    });
+    expect(addAccount).not.toHaveBeenCalled();
+    expect(switchAccount).not.toHaveBeenCalled();
   });
 
   it('prefills the email of an account that needs to sign in again', () => {
