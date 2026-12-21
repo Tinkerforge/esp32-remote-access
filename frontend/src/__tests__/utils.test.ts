@@ -81,6 +81,8 @@ function answerSecretManagement(msg: Message) {
     triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'cleared' });
   } else if (msg.type === MessageType.ReserveSecret) {
     triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'reserved', reservation: 'reservation' });
+  } else if (msg.type === MessageType.UpdateSecretExpiration) {
+    triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'updated' });
   }
 }
 
@@ -101,8 +103,8 @@ function stubClientMethod(client: object, method: 'GET' | 'POST', implementation
 }
 
 function refreshResponds(result: () => unknown) {
-  stubClientMethod(utils.fetchClient, 'GET', async (path) => {
-    if (path === '/auth/jwt_refresh') {
+  stubClientMethod(utils.publicClient, 'GET', async (path) => {
+    if (path === '/accounts/{account_id}/auth/jwt_refresh') {
       return result();
     }
     return { error: 'unexpected', response: { status: 500 } };
@@ -189,8 +191,8 @@ describe('utils', () => {
         }
       });
       withServiceWorker(postMessage);
-      await utils.storeSecretKeyInServiceWorker('account-1', 'abc', 'reservation');
-      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.StoreSecret, id: expect.any(String), account_id: 'account-1', reservation: 'reservation', data: 'abc' });
+      await utils.storeSecretKeyInServiceWorker('account-1', 'abc', 'reservation', 1234);
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.StoreSecret, id: expect.any(String), account_id: 'account-1', reservation: 'reservation', expires_at: 1234, data: 'abc' });
     });
 
     it('rejects when the service worker fails to store the secret', async () => {
@@ -321,6 +323,115 @@ describe('utils', () => {
     });
   });
 
+  describe('sweepSecretKeys', () => {
+    function sweepingWorker(missing: string[] | string) {
+      const postMessage = vi.fn((msg: Message) => {
+        if (msg.type === MessageType.SweepSecrets) {
+          triggerSWMessage({ type: msg.type, id: msg.id, data: typeof missing === 'string' ? missing : { missing } });
+        }
+      });
+      withServiceWorker(postMessage);
+      return postMessage;
+    }
+
+    function sweeps(postMessage: Mock) {
+      return postMessage.mock.calls.filter(([msg]) => msg.type === MessageType.SweepSecrets).length;
+    }
+
+    beforeEach(() => {
+      accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountOne, accountTwo, { id: 'account-3', email: 'three@example.com', loginSalt: 'salt', expired: true }];
+      accountsMock.accounts.value = accountsMock.stored;
+      vi.mocked(expireAccount).mockImplementation((id) => {
+        accountsMock.stored = accountsMock.stored.map((account) => account.id === id ? { ...account, expired: true } : account);
+        accountsMock.accounts.value = accountsMock.stored;
+      });
+    });
+
+    afterEach(() => {
+      vi.mocked(expireAccount).mockReset();
+    });
+
+    it('keeps the secrets of logged in accounts and migrations', async () => {
+      window.localStorage.setItem('loginSalt', 'legacy-salt');
+      window.localStorage.setItem('migratedLegacyAccount', JSON.stringify({ id: 'migrated-id', refreshExpiresAt: 1234 }));
+      const postMessage = sweepingWorker([]);
+
+      await utils.sweepSecretKeys();
+
+      expect(navigator.locks.request).toHaveBeenCalledWith('accountSession', { mode: 'shared' }, expect.any(Function));
+      expect(postMessage).toHaveBeenCalledWith({
+        type: MessageType.SweepSecrets,
+        id: expect.any(String),
+        data: { accounts: ['account-1', 'account-2', 'migrated-id'], legacy: true },
+      });
+      expect(expireAccount).not.toHaveBeenCalled();
+    });
+
+    it('expires accounts without a secret and leaves the active one', async () => {
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      sweepingWorker(['account-1']);
+
+      await utils.sweepSecretKeys();
+
+      expect(expireAccount).toHaveBeenCalledWith('account-1');
+      expect(invalidated).toHaveBeenCalled();
+      expect(switchAccount).toHaveBeenCalledWith('account-2');
+    });
+
+    it('keeps the active account when another account lost its secret', async () => {
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      sweepingWorker(['account-2']);
+
+      await utils.sweepSecretKeys();
+
+      expect(expireAccount).toHaveBeenCalledWith('account-2');
+      expect(invalidated).not.toHaveBeenCalled();
+      expect(switchAccount).not.toHaveBeenCalled();
+    });
+
+    it('does not expire accounts when the sweep fails', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      sweepingWorker('error: broken');
+
+      await utils.sweepSecretKeys();
+
+      expect(warn).toHaveBeenCalled();
+      expect(expireAccount).not.toHaveBeenCalled();
+    });
+
+    it('sweeps periodically and on resume once started', async () => {
+      vi.useFakeTimers();
+      try {
+        const postMessage = sweepingWorker([]);
+        vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sweeps(postMessage)).toBe(0);
+
+        utils.startSecretKeySweeps();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sweeps(postMessage)).toBe(1);
+
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sweeps(postMessage)).toBe(1);
+
+        await vi.advanceTimersByTimeAsync(60 * 1000);
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sweeps(postMessage)).toBe(2);
+
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+        expect(sweeps(postMessage)).toBe(3);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('endAccountSession', () => {
     it('ends the session with the refresh cookie only', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
@@ -417,12 +528,39 @@ describe('utils', () => {
     });
 
     it('treats 502 error as success and keeps user logged in', async () => {
-      serviceWorkerWithSecret('ANY');
+      const postMessage = serviceWorkerWithSecret('ANY');
       refreshResponds(() => ({ error: 'bad_gateway', response: { status: 502 } }));
 
       await utils.refresh_access_token();
       expect(expireAccount).not.toHaveBeenCalled();
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+      expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.UpdateSecretExpiration }));
+    });
+
+    it('extends the stored secret of the account when its session was rotated', async () => {
+      const postMessage = serviceWorkerWithSecret('SGVjcmV0');
+      refreshResponds(() => ({ data: { refresh_expires_at: 1234 }, error: undefined, response: { status: 200 } }));
+
+      await utils.refresh_access_token();
+      expect(postMessage).toHaveBeenCalledWith({ type: MessageType.UpdateSecretExpiration, id: expect.any(String), account_id: 'account-1', expires_at: 1234, data: null });
+      expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+    });
+
+    it('keeps the user logged in when the expiration can not be updated', async () => {
+      silenceConsole();
+      const postMessage = vi.fn((msg: Message) => {
+        if (msg.type === MessageType.RequestSecret) {
+          triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'SGVjcmV0' });
+        } else {
+          triggerSWMessage({ type: msg.type, id: msg.id, account_id: msg.account_id, data: 'error: full' });
+        }
+      });
+      withServiceWorker(postMessage);
+      refreshResponds(() => ({ data: { refresh_expires_at: 1234 }, error: undefined, response: { status: 200 } }));
+
+      await utils.refresh_access_token();
+      expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+      expect(logoutSpy).not.toHaveBeenCalled();
     });
 
     it('catch block logs error and keeps the user logged in when the secret exists', async () => {
@@ -483,6 +621,7 @@ describe('utils', () => {
       }
     });
 
+    // TODO: Remove after 2027-03-21 together with migrateLegacySession.
     describe('legacy session migration', () => {
       beforeEach(() => {
         accountsMock.activeAccount = null;
@@ -511,7 +650,7 @@ describe('utils', () => {
       }
 
       function migrationResponds() {
-        stubClientMethod(utils.publicClient, 'POST', async () => ({ data: { id: 'migrated-id' }, response: { status: 200 } }));
+        stubClientMethod(utils.publicClient, 'POST', async () => ({ data: { id: 'migrated-id', refresh_expires_at: 1234 }, response: { status: 200 } }));
       }
 
       it('moves the legacy session and secret to a new account', async () => {
@@ -525,7 +664,7 @@ describe('utils', () => {
         expect(navigator.locks.request).toHaveBeenCalledWith('accountSession', expect.any(Function));
         expect(utils.publicClient.POST).toHaveBeenCalledWith('/auth/migrate_session', { credentials: 'same-origin', signal: expect.any(AbortSignal) });
         expect((fetchSpy.mock.calls[0][0] as Request).url).toContain('/api/accounts/migrated-id/user/me');
-        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', reservation: 'reservation', data: 'legacy-key' }));
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', reservation: 'reservation', expires_at: 1234, data: 'legacy-key' }));
         expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: undefined, data: null });
         expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
         expect(window.localStorage.getItem('loginSalt')).toBeNull();
@@ -576,12 +715,27 @@ describe('utils', () => {
 
         await utils.refresh_access_token();
 
-        expect(window.localStorage.getItem('migratedLegacyAccount')).toBe('migrated-id');
+        expect(window.localStorage.getItem('migratedLegacyAccount')).toBe(JSON.stringify({ id: 'migrated-id', refreshExpiresAt: 1234 }));
         expect(window.localStorage.getItem('loginSalt')).toBe('legacy-salt');
         expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ClearSecret }));
         expect(addAccount).not.toHaveBeenCalled();
       });
 
+      it('resumes a migration with the expiration of the migrated session', async () => {
+        window.localStorage.setItem('migratedLegacyAccount', JSON.stringify({ id: 'migrated-id', refreshExpiresAt: 1234 }));
+        const postMessage = migratingWorker();
+        withServiceWorker(postMessage);
+        stubClientMethod(utils.publicClient, 'POST');
+        respondToUserMe();
+
+        await utils.refresh_access_token();
+
+        expect(utils.publicClient.POST).not.toHaveBeenCalled();
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', expires_at: 1234, data: 'legacy-key' }));
+        expect(switchAccount).toHaveBeenCalledWith('migrated-id', '/');
+      });
+
+      // TODO: Remove after 2027-03-21. Covers the plain account ID stored by older versions.
       it('finishes a migration that the server already completed', async () => {
         window.localStorage.setItem('migratedLegacyAccount', 'migrated-id');
         const postMessage = migratingWorker();
@@ -592,7 +746,7 @@ describe('utils', () => {
         await utils.refresh_access_token();
 
         expect(utils.publicClient.POST).not.toHaveBeenCalled();
-        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', data: 'legacy-key' }));
+        expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', expires_at: undefined, data: 'legacy-key' }));
         expect(addAccount).toHaveBeenCalledWith({ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' });
         expect(window.localStorage.getItem('migratedLegacyAccount')).toBeNull();
         expect(switchAccount).toHaveBeenCalledWith('migrated-id', '/');
@@ -891,7 +1045,7 @@ describe('utils', () => {
       }));
       utils.loggedIn.value = utils.AppState.Loading;
       const refreshing = utils.refresh_access_token();
-      await vi.waitFor(() => expect(utils.fetchClient.GET).toHaveBeenCalled());
+      await vi.waitFor(() => expect(utils.publicClient.GET).toHaveBeenCalled());
 
       accountsMock.stored = [];
       accountsMock.accounts.value = [];
@@ -909,7 +1063,7 @@ describe('utils', () => {
         respond = () => resolve({ error: 'expired', response: { status: 401 } });
       }));
       const refreshing = utils.refresh_access_token();
-      await vi.waitFor(() => expect(utils.fetchClient.GET).toHaveBeenCalled());
+      await vi.waitFor(() => expect(utils.publicClient.GET).toHaveBeenCalled());
 
       accountsMock.stored = [{ ...accountOne, session: 'new' }];
       respond();

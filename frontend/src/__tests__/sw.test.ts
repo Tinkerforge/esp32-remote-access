@@ -26,8 +26,23 @@ async function reserve(accountId: string) {
     return (await answer({ type: MessageType.ReserveSecret, id: 'reserve', account_id: accountId, data: null })).reservation!;
 }
 
-async function store(accountId: string, secret: string, reservation?: string) {
-    return (await answer({ type: MessageType.StoreSecret, id: 'store', account_id: accountId, reservation, data: secret })).data;
+async function store(accountId: string, secret: string, reservation?: string, expiresAt?: number) {
+    return (await answer({ type: MessageType.StoreSecret, id: 'store', account_id: accountId, reservation, expires_at: expiresAt, data: secret })).data;
+}
+
+async function updateExpiration(accountId: string, expiresAt: number) {
+    return (await answer({ type: MessageType.UpdateSecretExpiration, id: 'update', account_id: accountId, expires_at: expiresAt, data: null })).data;
+}
+
+async function sweep(accounts: string[], legacy = false) {
+    return (await answer({ type: MessageType.SweepSecrets, id: 'sweep', data: { accounts, legacy } })).data;
+}
+
+const NOW = 1_800_000_000;
+const MAX_SESSION_AGE = 60 * 24 * 60 * 60;
+
+function storedRecord(name: string) {
+    return JSON.parse(cache.get(name)!) as { key: string, expires_at: number };
 }
 
 async function loadServiceWorker() {
@@ -47,7 +62,7 @@ describe('service worker', () => {
         cache = new Map();
         vi.stubGlobal('self', {
             addEventListener: (type: string, cb: Handler) => handlers.set(type, cb),
-            location: { origin: 'https://host' },
+            location: { origin: 'https://host', href: 'https://host/sw.js' },
             clients: { claim: vi.fn(async () => {}), matchAll: vi.fn(async () => []) },
             skipWaiting: vi.fn(),
         });
@@ -57,6 +72,7 @@ describe('service worker', () => {
                 put: async (key: string, response: Response) => { cache.set(key, await response.text()); },
                 match: async (key: string) => cache.has(key) ? new Response(cache.get(key)) : undefined,
                 delete: async (key: string) => cache.delete(key),
+                keys: async () => [...cache.keys()].map((key) => new Request(new URL(key, 'https://host/sw.js'))),
             })),
             delete: vi.fn(async () => { cache.clear(); return true; }),
         });
@@ -66,6 +82,7 @@ describe('service worker', () => {
 
     afterEach(() => {
         vi.unstubAllGlobals();
+        vi.restoreAllMocks();
     });
 
     it('keeps the secret of every account separate', async () => {
@@ -149,6 +166,133 @@ describe('service worker', () => {
         await vi.waitFor(() => expect(cleared).toHaveBeenCalled());
         expect(stored).toHaveBeenCalled();
         expect(await requestSecret('first')).toBeNull();
+    });
+
+    describe('expiration', () => {
+        let now: number;
+
+        beforeEach(() => {
+            now = NOW;
+            vi.spyOn(Date, 'now').mockImplementation(() => now * 1000);
+        });
+
+        it('never returns a secret after its session expired', async () => {
+            expect(await store('first', 'first-key', await reserve('first'), NOW + 100)).toBe('stored');
+            expect(storedRecord('secret-key/first')).toEqual({ key: 'first-key', expires_at: NOW + 100 });
+            expect(await requestSecret('first')).toBe('first-key');
+
+            now = NOW + 100;
+            expect(await requestSecret('first')).toBeNull();
+            expect(cache.has('secret-key/first')).toBe(false);
+        });
+
+        it('rejects storing a secret whose session already expired', async () => {
+            vi.spyOn(console, 'error').mockImplementation(() => {});
+            expect(await store('first', 'first-key', await reserve('first'), NOW - 1)).toMatch(/^error:/);
+            expect(cache.has('secret-key/first')).toBe(false);
+        });
+
+        it('rejects invalid records', async () => {
+            cache.set('secret-key/first', '{"key":"first-key"}');
+            cache.set('secret-key/second', '{broken');
+            expect(await requestSecret('first')).toBeNull();
+            expect(await requestSecret('second')).toBeNull();
+            expect(cache.size).toBe(0);
+        });
+
+        // TODO: Remove after 2027-03-21 together with secrets stored without an expiration.
+        it('limits secrets stored without an expiration to the longest possible session', async () => {
+            cache.set('secret-key/first', 'first-key');
+            expect(await requestSecret('first')).toBe('first-key');
+            expect(storedRecord('secret-key/first')).toEqual({ key: 'first-key', expires_at: NOW + MAX_SESSION_AGE });
+
+            expect(await store('second', 'second-key', await reserve('second'))).toBe('stored');
+            expect(storedRecord('secret-key/second').expires_at).toBe(NOW + MAX_SESSION_AGE);
+
+            now = NOW + MAX_SESSION_AGE;
+            expect(await requestSecret('first')).toBeNull();
+            expect(await requestSecret('second')).toBeNull();
+        });
+
+        it('extends only the secret of the refreshed account', async () => {
+            await store('first', 'first-key', await reserve('first'), NOW + 100);
+            await store('second', 'second-key', await reserve('second'), NOW + 100);
+
+            expect(await updateExpiration('first', NOW + 500)).toBe('updated');
+            now = NOW + 200;
+            expect(await requestSecret('first')).toBe('first-key');
+            expect(await requestSecret('second')).toBeNull();
+        });
+
+        it('does not restore a deleted secret when updating its expiration', async () => {
+            await store('first', 'first-key', await reserve('first'), NOW + 100);
+            await answer({ type: MessageType.ClearSecret, id: 'clear', account_id: 'first', data: null });
+
+            expect(await updateExpiration('first', NOW + 500)).toBe('updated');
+            expect(cache.has('secret-key/first')).toBe(false);
+        });
+
+        it('removes expired and orphaned secrets and reports accounts without a secret', async () => {
+            await store('first', 'first-key', await reserve('first'), NOW + 100);
+            await store('expired', 'expired-key', await reserve('expired'), NOW + 10);
+            await store('logged-out', 'logged-out-key', await reserve('logged-out'), NOW + 100);
+            const pending = await reserve('signing-in');
+            cache.set('secret-key', 'legacy-key');
+            cache.set('unrelated', 'kept');
+
+            now = NOW + 50;
+            expect(await sweep(['first', 'expired', 'signing-in', 'missing'])).toEqual({ missing: ['expired', 'signing-in', 'missing'] });
+
+            expect([...cache.keys()].sort()).toEqual([
+                'secret-key/first',
+                'secret-reservation/expired',
+                'secret-reservation/first',
+                'secret-reservation/signing-in',
+                'unrelated',
+            ]);
+            expect(await store('signing-in', 'new-key', pending, NOW + 100)).toBe('stored');
+        });
+
+        // TODO: Remove after 2027-03-21 together with LEGACY_SECRET_KEY.
+        it('keeps the secret from before multi-account support while it can be migrated', async () => {
+            cache.set('secret-key', 'legacy-key');
+            await sweep([], true);
+            expect(await requestSecret()).toBe('legacy-key');
+
+            await sweep([], false);
+            expect(cache.has('secret-key')).toBe(false);
+        });
+
+        it('rejects invalid sweep messages', async () => {
+            vi.spyOn(console, 'error').mockImplementation(() => {});
+            cache.set('secret-key/first', 'first-key');
+            expect((await answer({ type: MessageType.SweepSecrets, id: 'sweep', data: null })).data).toMatch(/^error:/);
+            expect(cache.has('secret-key/first')).toBe(true);
+        });
+
+        it('removes expired secrets when it is activated', async () => {
+            await store('first', 'first-key', await reserve('first'), NOW + 100);
+            await store('second', 'second-key', await reserve('second'), NOW + 10);
+            now = NOW + 50;
+
+            const waitUntil = vi.fn();
+            handlers.get('activate')!({ type: 'activate', waitUntil });
+            await waitUntil.mock.calls[0][0];
+
+            expect(cache.has('secret-key/first')).toBe(true);
+            expect(cache.has('secret-key/second')).toBe(false);
+        });
+    });
+
+    it('keeps the expiration of a cached token refresh', async () => {
+        vi.mocked(fetch).mockResolvedValueOnce(Response.json({ refresh_expires_at: 123 }));
+        const first = fetchEvent('https://host/api/accounts/first/auth/jwt_refresh');
+        const response = await (first.respondWith.mock.calls[0][0] as Promise<Response>);
+        expect(await response.json()).toEqual({ refresh_expires_at: 123 });
+
+        const cached = fetchEvent('https://host/api/accounts/first/auth/jwt_refresh');
+        expect(await (cached.respondWith.mock.calls[0][0] as Response).json()).toEqual({ refresh_expires_at: 123 });
+        expect(fetch).toHaveBeenCalledTimes(1);
     });
 
     it('caches token refreshes per account', async () => {

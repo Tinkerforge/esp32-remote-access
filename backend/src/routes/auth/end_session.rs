@@ -86,7 +86,7 @@ mod tests {
     use crate::{
         models::session_scope::ACCOUNT_SCOPE,
         routes::{
-            auth::jwt_refresh::jwt_refresh,
+            auth::jwt_refresh::account_jwt_refresh,
             user::tests::{get_test_uuid, TestUser},
         },
         tests::configure,
@@ -98,7 +98,7 @@ mod tests {
                 App::new().configure(configure).service(
                     web::scope(ACCOUNT_SCOPE)
                         .service(end_session)
-                        .service(jwt_refresh),
+                        .service(account_jwt_refresh),
                 ),
             )
             .await

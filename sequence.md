@@ -56,12 +56,12 @@ sequenceDiagram
     Note over Browser: login_key = Argon2id(password, login_salt)
     Browser->>Backend: POST /api/auth/account_login {email, login_key}
     Note over Backend: Require verified account and validate login-key hash<br/>Create refresh-token database record
-    Backend-->>Browser: Account UUID, account-scoped access and refresh cookies
+    Backend-->>Browser: Account UUID, refresh expiration, account-scoped access and refresh cookies
     Browser->>Backend: GET /api/accounts/UUID/user/get_secret
     Backend-->>Browser: Encrypted secret, secret_salt, secret_nonce
     Browser->>SW: Reserve storing the secret key of the account
     Note over Browser: Derive secret_key from password and secret_salt
-    Browser->>SW: Store Base64 secret_key with the reservation in Cache Storage
+    Browser->>SW: Store Base64 secret_key and refresh expiration with the reservation in Cache Storage
     Note over Browser: Add the account with its login salt to local storage<br/>Reload the page with the new account selected
     Note over Browser: Decrypt account secret when needed<br/>Derive its public key locally
 ```
@@ -100,6 +100,8 @@ elsewhere, the session ID differs and the tab reloads.
 `refresh_token` cookies with path `/` for older clients. On startup the
 frontend exchanges such a session for an account session using
 `POST /api/auth/migrate_session` and moves the stored secret key to the account.
+The account UUID and refresh expiration of a migrated session are kept in local
+storage until the key is stored, so an interrupted migration can be finished.
 
 ## Refresh and logout
 
@@ -112,7 +114,8 @@ sequenceDiagram
     Backend->>DB: Look up refresh-token record
     alt Signature, expiration and stored session of this account are valid
         Backend->>DB: Delete old record and create new refresh record
-        Backend-->>Browser: New account_access_token and account_refresh_token cookies
+        Backend-->>Browser: New account_access_token and account_refresh_token cookies and refresh expiration
+        Browser->>SW: Update the expiration of the account's secret key
     else Token/session is invalid
         Backend-->>Browser: Error response and cookie removals
     end
@@ -139,7 +142,18 @@ the tab's session is still current. Browser Web Locks coordinate refresh and
 logout per account and serialize them with sign-in, including writes to account
 storage. On expiration, the detecting tab stops its connections before waiting
 for key deletion. The service worker can reuse a successful refresh response
-of an account for three minutes.
+of an account for three minutes. A reused response carries the original refresh
+expiration, so it does not extend the stored key.
+
+Stored keys expire with the refresh session of their account. Only a successful
+rotation of that account's session extends its key, and a failed refresh by
+itself does not remove it. The service worker never returns an expired key and
+removes expired keys when it is activated. Each tab also sweeps the keys at
+startup, when it becomes visible again and every hour. The sweep holds the
+session lock in shared mode, so it can not overlap sign-in or migration, and
+removes keys and reservations of accounts that are no longer logged in. The
+key of a migration in progress is kept. Accounts left without a key are marked
+expired, so every tab showing them stops using them.
 
 ## Register a device
 

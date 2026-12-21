@@ -24,6 +24,7 @@ pub mod generate_salt;
 pub mod get_login_salt;
 pub mod jwt_refresh;
 pub mod login;
+// TODO: Remove after 2027-03-21. Only sessions from before multi-account support are migrated.
 pub mod migrate_session;
 pub mod recovery;
 pub mod register;
@@ -46,6 +47,7 @@ pub fn configure(cfg: &mut ServiceConfig) {
         .service(recovery::recovery)
         .service(login::login)
         .service(login::account_login)
+        // TODO: Remove after 2027-03-21 together with migrate_session.
         .service(migrate_session::migrate_session)
         .service(service_token::service_token);
     cfg.service(scope);

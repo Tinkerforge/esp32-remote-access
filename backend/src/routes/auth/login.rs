@@ -142,7 +142,7 @@ pub async fn login(
     req: HttpRequest,
 ) -> Result<impl Responder, actix_web::Error> {
     let user = authenticate(&state, &data, &rate_limiter, &req).await?;
-    let cookies = create_session_cookies(
+    let session = create_session_cookies(
         &state,
         user.id,
         SessionScope::Legacy,
@@ -152,12 +152,14 @@ pub async fn login(
     )
     .await?;
 
-    Ok(response_with_cookies(cookies).body(""))
+    Ok(response_with_cookies(session.cookies).body(""))
 }
 
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct AccountSessionResponse {
     pub id: String,
+    /// Unix timestamp in seconds after which the refresh session can no longer be used.
+    pub refresh_expires_at: i64,
 }
 
 /// Login user with a session that is only valid below `/accounts/{id}`.
@@ -179,7 +181,7 @@ pub async fn account_login(
     req: HttpRequest,
 ) -> Result<impl Responder, actix_web::Error> {
     let user = authenticate(&state, &data, &rate_limiter, &req).await?;
-    let cookies = create_session_cookies(
+    let session = create_session_cookies(
         &state,
         user.id,
         SessionScope::Account(user.id),
@@ -189,9 +191,12 @@ pub async fn account_login(
     )
     .await?;
 
-    Ok(response_with_cookies(cookies).json(AccountSessionResponse {
-        id: user.id.to_string(),
-    }))
+    Ok(
+        response_with_cookies(session.cookies).json(AccountSessionResponse {
+            id: user.id.to_string(),
+            refresh_expires_at: session.refresh_expires_at,
+        }),
+    )
 }
 
 async fn authenticate(
@@ -214,13 +219,19 @@ pub enum SessionCheck<'a> {
     Rotate(uuid::Uuid),
 }
 
+pub struct SessionCookies {
+    pub cookies: [String; 2],
+    /// Unix timestamp in seconds of the refresh token's expiration.
+    pub refresh_expires_at: i64,
+}
+
 /// Create the access and refresh cookies for a new session of `user_id`.
 pub async fn create_session_cookies(
     state: &web::Data<AppState>,
     user_id: uuid::Uuid,
     scope: SessionScope,
     check: SessionCheck<'_>,
-) -> actix_web::Result<[String; 2]> {
+) -> actix_web::Result<SessionCookies> {
     let now = Utc::now();
     let iat = now.timestamp() as usize;
     let exp = if let Some(exp) = now.checked_add_signed(TimeDelta::minutes(MAX_TOKEN_AGE_MINUTES)) {
@@ -248,17 +259,22 @@ pub async fn create_session_cookies(
         token,
         Duration::minutes(MAX_TOKEN_AGE_MINUTES),
     );
-    let refresh_cookie = create_refresh_token(state, user_id, scope, check).await?;
+    let (refresh_cookie, refresh_expires_at) =
+        create_refresh_token(state, user_id, scope, check).await?;
 
-    Ok([access_cookie, refresh_cookie])
+    Ok(SessionCookies {
+        cookies: [access_cookie, refresh_cookie],
+        refresh_expires_at,
+    })
 }
 
+/// Returns the refresh cookie and the Unix timestamp in seconds of its expiration.
 pub async fn create_refresh_token(
     state: &web::Data<AppState>,
     user_id: uuid::Uuid,
     scope: SessionScope,
     check: SessionCheck<'_>,
-) -> actix_web::Result<String> {
+) -> actix_web::Result<(String, i64)> {
     let token_id = uuid::Uuid::new_v4();
 
     let now = Utc::now();
@@ -349,10 +365,13 @@ pub async fn create_refresh_token(
         Err(_err) => return Err(Error::InternalError.into()),
     };
 
-    Ok(scope.session_cookie(
-        scope.refresh_cookie_name(),
-        token,
-        Duration::days(MAX_REFRESH_TOKEN_AGE_DAYS),
+    Ok((
+        scope.session_cookie(
+            scope.refresh_cookie_name(),
+            token,
+            Duration::days(MAX_REFRESH_TOKEN_AGE_DAYS),
+        ),
+        exp as i64,
     ))
 }
 
@@ -441,7 +460,7 @@ pub(crate) mod tests {
         let key = stored_login_key(&state, uid).await;
 
         for _ in 0..3 {
-            let cookie = create_refresh_token(
+            let (cookie, _) = create_refresh_token(
                 &state,
                 uid,
                 SessionScope::Legacy,
@@ -509,7 +528,7 @@ pub(crate) mod tests {
         )
         .await;
         let key = stored_login_key(&state, uid).await;
-        let cookie = create_refresh_token(
+        let (cookie, _) = create_refresh_token(
             &state,
             uid,
             SessionScope::Legacy,
@@ -581,7 +600,7 @@ pub(crate) mod tests {
         let ids = refresh_token_ids(&state, uid).await;
         assert_eq!(ids.len(), MAX_REFRESH_TOKENS_PER_USER as usize);
         for result in results {
-            let cookie = result.unwrap();
+            let (cookie, _) = result.unwrap();
             assert!(ids.contains(&refresh_cookie_id(&cookie, &state)));
         }
     }

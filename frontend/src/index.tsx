@@ -30,7 +30,7 @@ import Card from "react-bootstrap/Card";
 import Tabs from "react-bootstrap/Tabs";
 import Tab from "react-bootstrap/Tab";
 import { ErrorAlert, showAlert, showDeferredAlerts } from './components/Alert.js';
-import { isDebugMode, is_warp_app, refresh_access_token } from './utils';
+import { isDebugMode, is_warp_app, refresh_access_token, startSecretKeySweeps } from './utils';
 import { AppState, loggedIn } from './utils.js';
 import { Col, Form, Spinner } from 'react-bootstrap';
 import Modal from "react-bootstrap/Modal";
@@ -156,6 +156,7 @@ export function App() {
         }
         showDeferredAlerts();
         refresh_access_token();
+        startSecretKeySweeps();
         startVersionChecking(10);
     }, []);
 

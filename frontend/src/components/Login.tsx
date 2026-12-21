@@ -111,11 +111,12 @@ export class Login extends Component<LoginProps, LoginState> {
         const {data: user} = await accountClient.GET("/user/me", {credentials: "same-origin", signal: signal()});
 
         try {
-            await storeSecretKeyInServiceWorker(session.id, encoded_key, reservation);
+            await storeSecretKeyInServiceWorker(session.id, encoded_key, reservation, session.refresh_expires_at);
         } catch (e) {
             showAlert(String(e), "danger");
             return;
         }
+        // TODO: Remove after 2027-03-21 together with clearLegacySession.
         await clearLegacySession();
         addAccount({
             id: session.id,

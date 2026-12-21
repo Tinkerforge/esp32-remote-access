@@ -4,13 +4,15 @@ use actix_web::{
     error::ErrorUnauthorized,
     get,
     http::header::{HeaderValue, SET_COOKIE},
-    web, HttpRequest, HttpResponse, Responder,
+    web, HttpRequest, HttpResponse,
 };
 use chrono::Utc;
 use db_connector::models::refresh_tokens::RefreshToken;
 use diesel::{result::Error::NotFound, QueryDsl};
 use diesel_async::RunQueryDsl as _;
 use jsonwebtoken::{decode, DecodingKey, Validation};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::{
     error::Error,
@@ -19,7 +21,7 @@ use crate::{
         session_scope::{response_with_cookies, SessionScope},
         token_claims::TokenClaims,
     },
-    routes::auth::login::{create_session_cookies, SessionCheck},
+    routes::auth::login::{create_session_cookies, SessionCheck, SessionCookies},
     utils::get_connection,
     AppState,
 };
@@ -87,17 +89,17 @@ pub(crate) async fn rotate_session(
     req: &HttpRequest,
     scope: SessionScope,
     new_scope: impl FnOnce(uuid::Uuid) -> SessionScope,
-) -> actix_web::Result<(uuid::Uuid, [String; 2])> {
+) -> actix_web::Result<(uuid::Uuid, SessionCookies)> {
     let state = req.app_data::<web::Data<AppState>>().unwrap();
     let (token_id, user_id) = validate_token(req, scope).await?;
-    let cookies = create_session_cookies(
+    let session = create_session_cookies(
         state,
         user_id,
         new_scope(user_id),
         SessionCheck::Rotate(token_id),
     )
     .await?;
-    Ok((user_id, cookies))
+    Ok((user_id, session))
 }
 
 pub async fn delete_refresh_token(
@@ -118,11 +120,18 @@ pub async fn delete_refresh_token(
     Ok(())
 }
 
-/// Refresh the jwt-token. A valid refresh-token is needed.
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
+pub struct RefreshResponse {
+    /// Unix timestamp in seconds after which the new refresh session can no longer be used.
+    pub refresh_expires_at: i64,
+}
+
+// TODO: Remove after 2027-03-21. Only frontends from before multi-account support use this route.
+/// Rotate a site-wide session using its refresh token.
 #[utoipa::path(
     context_path = "/auth",
     responses(
-        (status = 200),
+        (status = 200, description = "New site-wide session cookies with an empty response body"),
         (status = 401, description = "The refresh token was invalid", body = String)
     ),
     security(
@@ -130,17 +139,47 @@ pub async fn delete_refresh_token(
     )
 )]
 #[get("/jwt_refresh")]
-pub async fn jwt_refresh(req: HttpRequest) -> actix_web::Result<impl Responder> {
+pub async fn jwt_refresh(req: HttpRequest) -> actix_web::Result<HttpResponse> {
+    refresh_session(req).await
+}
+
+/// Rotate the refresh session of the account in the path.
+#[utoipa::path(
+    context_path = "/accounts/{account_id}/auth",
+    params(
+        ("account_id" = String, Path, format = "uuid", description = "Account UUID")
+    ),
+    responses(
+        (status = 200, description = "New account session cookies and refresh expiration", body = RefreshResponse),
+        (status = 401, description = "The refresh token was invalid", body = String)
+    ),
+    security(
+        ("refresh" = [])
+    )
+)]
+#[get("/jwt_refresh")]
+pub async fn account_jwt_refresh(req: HttpRequest) -> actix_web::Result<HttpResponse> {
+    refresh_session(req).await
+}
+
+async fn refresh_session(req: HttpRequest) -> actix_web::Result<HttpResponse> {
     let scope = SessionScope::from_request(&req)?;
-    let cookies = match rotate_session(&req, scope, |_| scope).await {
-        Ok((_, cookies)) => cookies,
+    let session = match rotate_session(&req, scope, |_| scope).await {
+        Ok((_, session)) => session,
         Err(err) => {
             log::error!("JWT-Refresh failed: {err}");
             return clear_session(err, scope);
         }
     };
 
-    Ok(response_with_cookies(cookies).body(""))
+    let mut response = response_with_cookies(session.cookies);
+    Ok(match scope {
+        // TODO: Remove after 2027-03-21 together with the site-wide jwt_refresh route.
+        SessionScope::Legacy => response.body(""),
+        SessionScope::Account(_) => response.json(RefreshResponse {
+            refresh_expires_at: session.refresh_expires_at,
+        }),
+    })
 }
 
 /// Turn `err` into a response that also removes the session cookies of `scope`.
@@ -204,6 +243,9 @@ mod tests {
             }
         }
         assert_eq!(bitmap, 3);
+
+        // Older clients expect the empty body of the site-wide session.
+        assert!(test::read_body(resp).await.is_empty());
     }
 
     #[actix_web::test]

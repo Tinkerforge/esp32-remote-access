@@ -31,7 +31,11 @@ its password hash.
 
 The browser keeps the Base64-encoded **derived `secret_key`** of every logged in
 account in the service worker's Cache Storage (`secret-cache-v1`, key
-`secret-key/ACCOUNT_UUID`). The account list in local storage (`accounts`)
+`secret-key/ACCOUNT_UUID`). Each entry is a JSON record `{key, expires_at}`.
+`expires_at` is the refresh session's expiration as a Unix timestamp in seconds.
+A key stored as plain text by an older version is given the longest remaining
+session lifetime (60 days from when it is first read) until its account's next
+refresh. The account list in local storage (`accounts`)
 holds each account's UUID, email, login salt, whether its refresh session
 expired, and a random session ID that changes with every login. The decrypted
 secret and public key of the account shown in a tab are also held in frontend

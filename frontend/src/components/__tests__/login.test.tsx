@@ -41,7 +41,7 @@ describe('Login Component', () => {
     // default happy path mocks
     mockUtils.get_salt_for_user.mockResolvedValue(new Uint8Array([1, 2, 3]));
     mockUtils.generate_hash.mockResolvedValue(new Uint8Array([9, 10, 11]));
-    mockUtils.publicClient.POST.mockResolvedValue({ data: { id: 'account-id' }, response: { status: 200 }, error: null });
+    mockUtils.publicClient.POST.mockResolvedValue({ data: { id: 'account-id', refresh_expires_at: 1234 }, response: { status: 200 }, error: null });
     accountClient = {
       GET: vi.fn(async (path: string) => path === '/user/me'
         ? { data: { email: 'user@example.com' }, response: { status: 200 } }
@@ -171,7 +171,8 @@ describe('Login Component', () => {
     expect(mockUtils.createAccountClient).toHaveBeenCalledWith('account-id');
     expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2);
     expect(mockUtils.reserveSecretKeyStorage).toHaveBeenCalledWith('account-id');
-    expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('account-id', 'encoded', 'reservation');
+    expect(mockUtils.storeSecretKeyInServiceWorker).toHaveBeenCalledWith('account-id', 'encoded', 'reservation', 1234);
+    // TODO: Remove after 2027-03-21 together with clearLegacySession.
     expect(mockUtils.clearLegacySession).toHaveBeenCalled();
     expect(addAccount).toHaveBeenCalledWith({ id: 'account-id', email: 'user@example.com', loginSalt: 'encoded' });
   });

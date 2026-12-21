@@ -27,6 +27,7 @@ use crate::{
     },
 };
 
+// TODO: Remove after 2027-03-21. Only sessions created by frontends from before multi-account support are migrated.
 /// Exchange a site-wide session for a session scoped to `/accounts/{id}`.
 /// The site-wide session is consumed and its cookies are removed.
 #[utoipa::path(
@@ -41,19 +42,21 @@ use crate::{
 )]
 #[post("/migrate_session")]
 pub async fn migrate_session(req: HttpRequest) -> actix_web::Result<HttpResponse> {
-    let (user_id, cookies) =
+    let (user_id, session) =
         match rotate_session(&req, SessionScope::Legacy, SessionScope::Account).await {
             Ok(v) => v,
             Err(err) => return clear_session(err, SessionScope::Legacy),
         };
 
     Ok(response_with_cookies(
-        cookies
+        session
+            .cookies
             .into_iter()
             .chain(SessionScope::Legacy.removal_cookies()),
     )
     .json(AccountSessionResponse {
         id: user_id.to_string(),
+        refresh_expires_at: session.refresh_expires_at,
     }))
 }
 
@@ -63,7 +66,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        routes::user::tests::{get_test_uuid, TestUser},
+        routes::{
+            auth::jwt_refresh::extract_token,
+            user::tests::{get_test_uuid, TestUser},
+        },
         tests::configure,
     };
 
@@ -99,6 +105,13 @@ mod tests {
 
         let body: AccountSessionResponse = test::read_body_json(resp).await;
         assert_eq!(body.id, uid.to_string());
+        let refresh_cookie = cookies
+            .iter()
+            .find(|c| c.name() == "account_refresh_token")
+            .unwrap();
+        let jwt_secret = std::env::var("JWT_SECRET").unwrap();
+        let (_, exp) = extract_token(refresh_cookie.value().to_owned(), &jwt_secret).unwrap();
+        assert_eq!(body.refresh_expires_at, exp as i64);
 
         // The legacy session can not be used again.
         let req = test::TestRequest::post()

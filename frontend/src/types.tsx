@@ -10,6 +10,8 @@ export enum MessageType {
     ClearSecret,
     ClearAllSecrets,
     ReserveSecret,
+    UpdateSecretExpiration,
+    SweepSecrets,
 }
 
 export interface Message {
@@ -20,7 +22,22 @@ export interface Message {
     id?: string,
     // Storing a secret requires a reservation that has not been invalidated by a deletion since.
     reservation?: string,
-    data: FetchMessage | ResponseMessage | SetupMessage | ErrorMessage | Uint8Array | string | null
+    // Unix timestamp in seconds after which a stored secret is no longer returned.
+    expires_at?: number,
+    data: FetchMessage | ResponseMessage | SetupMessage | ErrorMessage | SecretSweepMessage | SecretSweepResult | Uint8Array | string | null
+}
+
+export interface SecretSweepMessage {
+    // Secrets and reservations of other accounts are removed.
+    accounts: string[],
+    // Whether to keep the secret from before multi-account support.
+    // TODO: Remove after 2027-03-21 together with the legacy secret.
+    legacy: boolean,
+}
+
+export interface SecretSweepResult {
+    // Accounts of the sweep message without a usable secret.
+    missing: string[],
 }
 
 export interface FetchMessage {

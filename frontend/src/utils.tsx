@@ -6,7 +6,7 @@ import { logout } from "./components/Navbar";
 import i18n from "./i18n";
 import { showAlert } from "./components/Alert";
 import { Base64 } from "js-base64";
-import { Message, MessageType } from "./types";
+import { Message, MessageType, SecretSweepResult } from "./types";
 import Median from "median-js-bridge";
 import { reloadPage } from "./navigation";
 import {
@@ -112,7 +112,7 @@ function retryUnauthorized(retry: (request: Request, response: Response) => Prom
 export function createAccountClient(accountId: string) {
     const client = createClient<paths>({baseUrl: accountApiBase(accountId)});
     client.use(retryUnauthorized(async (request, response) => {
-        const refresh = await requestAccountRefresh(client);
+        const refresh = await requestAccountRefresh(accountId);
         return refresh.response.ok ? fetch(request, {signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT)}) : response;
     }));
     return client;
@@ -141,8 +141,12 @@ export function withAccountSessionLock<T>(operation: () => Promise<T>, accountId
         navigator.locks.request(`refreshLock:${accountId}`, operation));
 }
 
-function requestAccountRefresh(client: typeof fetchClient) {
-    return client.GET("/auth/jwt_refresh", {credentials: "same-origin", signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT)});
+function requestAccountRefresh(accountId: string) {
+    return publicClient.GET("/accounts/{account_id}/auth/jwt_refresh", {
+        params: {path: {account_id: accountId}},
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
+    });
 }
 
 // Call while holding the session lock, along with the local cleanup.
@@ -156,7 +160,7 @@ export async function endAllAccountSessions(accountId: string): Promise<boolean>
     const {response} = await logoutAll();
     if (response.status !== 401) return response.ok;
 
-    const refresh = await requestAccountRefresh(client);
+    const refresh = await requestAccountRefresh(accountId);
     if (!refresh.response.ok) return false;
 
     const retry = await logoutAll();
@@ -267,11 +271,37 @@ function activeAccountLost() {
     return true;
 }
 
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
 const LEGACY_LOGIN_SALT_KEY = "loginSalt";
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
 // Set once the server migrated the session, so the migration can be finished after a failure.
 const MIGRATED_ACCOUNT_KEY = "migratedLegacyAccount";
 const SERVICE_WORKER_UPDATE_TIMEOUT = 10000;
 
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
+interface MigratedAccount {
+    id: string,
+    refreshExpiresAt?: number,
+}
+
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
+function loadMigratedAccount(): MigratedAccount | null {
+    const stored = localStorage.getItem(MIGRATED_ACCOUNT_KEY);
+    if (!stored) {
+        return null;
+    }
+    try {
+        const parsed = JSON.parse(stored) as Partial<MigratedAccount>;
+        if (typeof parsed.id === "string") {
+            return {id: parsed.id, refreshExpiresAt: typeof parsed.refreshExpiresAt === "number" ? parsed.refreshExpiresAt : undefined};
+        }
+    } catch {
+        // TODO: Remove after 2027-03-21 and make refreshExpiresAt required. Older versions stored only the account ID.
+    }
+    return {id: stored};
+}
+
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
 // Remove the session data from before multi-account support.
 export async function clearLegacySession() {
     localStorage.removeItem(LEGACY_LOGIN_SALT_KEY);
@@ -279,6 +309,7 @@ export async function clearLegacySession() {
     await clearSecretKeyFromServiceWorker().catch((e: unknown) => console.error("Failed to remove the legacy secret key:", e));
 }
 
+// TODO: Remove after 2027-03-21 together with the legacy session migration.
 // After a server upgrade the page can be newer than the active service worker, which
 // does not understand the messages of this page. Wait until the newest worker is active.
 async function activateServiceWorkerUpdate() {
@@ -306,6 +337,7 @@ async function activateServiceWorkerUpdate() {
     });
 }
 
+// TODO: Remove after 2027-03-21. Only sessions created by frontends from before multi-account support are migrated.
 // Convert a session from before multi-account support into an account.
 // Returns true when the page is reloaded into the migrated account.
 async function migrateLegacySession(): Promise<boolean> {
@@ -336,8 +368,8 @@ async function migrateLegacySession(): Promise<boolean> {
             return;
         }
 
-        let accountId = localStorage.getItem(MIGRATED_ACCOUNT_KEY);
-        if (!accountId) {
+        let migrated = loadMigratedAccount();
+        if (!migrated) {
             const {data, response} = await publicClient.POST("/auth/migrate_session", {
                 credentials: "same-origin",
                 signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
@@ -348,16 +380,17 @@ async function migrateLegacySession(): Promise<boolean> {
                 }
                 return;
             }
-            accountId = data.id;
-            localStorage.setItem(MIGRATED_ACCOUNT_KEY, accountId);
+            migrated = {id: data.id, refreshExpiresAt: data.refresh_expires_at};
+            localStorage.setItem(MIGRATED_ACCOUNT_KEY, JSON.stringify(migrated));
         }
+        const accountId = migrated.id;
 
         const reservation = await reserveSecretKeyStorage(accountId);
         const {data: user} = await createAccountClient(accountId).GET("/user/me", {
             credentials: "same-origin",
             signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
         });
-        await storeSecretKeyInServiceWorker(accountId, secretKey, reservation);
+        await storeSecretKeyInServiceWorker(accountId, secretKey, reservation, migrated.refreshExpiresAt);
         addAccount({id: accountId, email: user?.email ?? "", loginSalt});
         await clearLegacySession();
         migratedAccount = accountId;
@@ -377,6 +410,7 @@ export async function refresh_access_token() {
     }
 
     retryPendingSecretCleanup();
+    // TODO: Remove after 2027-03-21 together with migrateLegacySession.
     try {
         if (await migrateLegacySession()) {
             return;
@@ -397,8 +431,12 @@ export async function refresh_access_token() {
     try {
         const refreshed = await withAccountSessionLock(async () => {
             if (activeAccountLost()) return false;
-            const {error, response} = await requestAccountRefresh(fetchClient);
+            const {data, error, response} = await requestAccountRefresh(account.id);
             if (activeAccountLost()) return false;
+            if (data?.refresh_expires_at !== undefined) {
+                await updateSecretKeyExpiration(account.id, data.refresh_expires_at)
+                    .catch((e: unknown) => console.error("Failed to update the expiration of the secret key:", e));
+            }
             if (!error || response.status === 502) return true;
 
             expireAccount(account.id);
@@ -611,15 +649,87 @@ export async function reserveSecretKeyStorage(accountId: string): Promise<string
     });
 }
 
-export async function storeSecretKeyInServiceWorker(accountId: string, secretKey: string, reservation: string): Promise<void> {
+// Without an expiration the service worker uses the latest one the session can have.
+// TODO: Remove after 2027-03-21 and make expiresAt required. Only migrations started by older versions lack it.
+export async function storeSecretKeyInServiceWorker(accountId: string, secretKey: string, reservation: string, expiresAt?: number): Promise<void> {
     const response = await requestFromServiceWorker({
         type: MessageType.StoreSecret,
         account_id: accountId,
         reservation,
+        expires_at: expiresAt,
         data: secretKey,
     });
     if (response.data !== "stored") {
         throw `Failed to store secretKey in Service Worker: ${response.data}`;
+    }
+}
+
+// Call while holding the session lock of the account, after its refresh session was rotated.
+async function updateSecretKeyExpiration(accountId: string, expiresAt: number): Promise<void> {
+    const response = await requestFromServiceWorker({
+        type: MessageType.UpdateSecretExpiration,
+        account_id: accountId,
+        expires_at: expiresAt,
+        data: null,
+    });
+    if (response.data !== "updated") {
+        throw `Failed to update the expiration of the secretKey in Service Worker: ${response.data}`;
+    }
+}
+
+const SECRET_SWEEP_INTERVAL = 60 * 60 * 1000;
+const SECRET_SWEEP_MIN_INTERVAL = 60 * 1000;
+let secretSweepsStarted = false;
+let lastSecretSweep = 0;
+
+// Removes expired keys and keys of accounts that are no longer logged in.
+// Accounts that lost their key expire, so every tab stops using them.
+export async function sweepSecretKeys() {
+    lastSecretSweep = Date.now();
+    try {
+        // Waiting for the service worker without the lock does not block sign-in in other tabs.
+        await navigator.serviceWorker.ready;
+        // Sign-in and migration hold the lock exclusively while they store a key.
+        const missing = await navigator.locks.request(ACCOUNT_SESSION_LOCK, {mode: "shared"}, async () => {
+            const keep = loadAccounts().filter((account) => !account.expired).map((account) => account.id);
+            // TODO: Remove after 2027-03-21. Only sessions from before multi-account support are migrated.
+            const migrated = loadMigratedAccount();
+            if (migrated) {
+                keep.push(migrated.id);
+            }
+            const response = await requestFromServiceWorker({
+                type: MessageType.SweepSecrets,
+                data: {accounts: keep, legacy: localStorage.getItem(LEGACY_LOGIN_SALT_KEY) !== null},
+            });
+            const result = response.data as SecretSweepResult | string | null;
+            if (!result || typeof result !== "object" || !Array.isArray(result.missing)) {
+                throw `Failed to sweep secret keys in Service Worker: ${result}`;
+            }
+            for (const accountId of result.missing) {
+                expireAccount(accountId);
+            }
+            return result.missing;
+        });
+        if (missing.length > 0) {
+            reconcileActiveAccount();
+        }
+    } catch (e) {
+        console.warn("Failed to remove expired secret keys:", e);
+    }
+}
+
+export function startSecretKeySweeps() {
+    if (secretSweepsStarted) {
+        return;
+    }
+    secretSweepsStarted = true;
+    sweepSecretKeys();
+    setInterval(sweepSecretKeys, SECRET_SWEEP_INTERVAL);
+}
+
+function sweepSecretKeysOnResume() {
+    if (secretSweepsStarted && Date.now() - lastSecretSweep >= SECRET_SWEEP_MIN_INTERVAL) {
+        sweepSecretKeys();
     }
 }
 
@@ -728,14 +838,18 @@ onAccountEvent((event) => {
 });
 
 // A suspended tab can miss account events.
+function onResume() {
+    reconcileActiveAccount();
+    sweepSecretKeysOnResume();
+}
 document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
-        reconcileActiveAccount();
+        onResume();
     }
 });
-document.addEventListener("resume", reconcileActiveAccount);
+document.addEventListener("resume", onResume);
 window.addEventListener("pageshow", (event) => {
     if (event.persisted) {
-        reconcileActiveAccount();
+        onResume();
     }
 });

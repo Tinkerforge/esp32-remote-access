@@ -13,6 +13,11 @@ struct LoginSchema {
     login_key: Vec<u8>,
 }
 
+#[derive(Deserialize)]
+struct AccountSessionResponse {
+    id: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct GetSecretResponse {
     secret: Vec<u8>,
@@ -73,7 +78,7 @@ pub struct Client {
     client: reqwest::Client,
     host: String,
     secret: [u8; 32],
-    logged_in: bool,
+    account_path: Option<String>,
     join_handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -94,8 +99,16 @@ impl Client {
             host,
             secret: [0u8; 32],
             join_handle: Arc::new(std::sync::Mutex::new(None)),
-            logged_in: false,
+            account_path: None,
         })
+    }
+
+    fn account_path(&self, path: &str) -> anyhow::Result<String> {
+        let base = self
+            .account_path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Not logged in"))?;
+        Ok(format!("{base}{path}"))
     }
 
     pub async fn get(&mut self, path: &str) -> anyhow::Result<reqwest::Response> {
@@ -104,7 +117,7 @@ impl Client {
             .get(format!("https://{}{}", self.host, path))
             .send()
             .await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.logged_in {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.account_path.is_some() {
             self.refresh_cookies().await?;
             resp = self
                 .client
@@ -127,7 +140,7 @@ impl Client {
             .body(body.clone())
             .send()
             .await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.logged_in {
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.account_path.is_some() {
             self.refresh_cookies().await?;
             resp = self
                 .client
@@ -143,11 +156,15 @@ impl Client {
     async fn refresh_cookies(&mut self) -> anyhow::Result<()> {
         let resp = self
             .client
-            .get(format!("{}{}", self.host, "/api/auth/jwt_refresh"))
+            .get(format!(
+                "https://{}{}",
+                self.host,
+                self.account_path("/auth/jwt_refresh")?
+            ))
             .send()
             .await?;
 
-        if resp.status().is_success() {
+        if !resp.status().is_success() {
             return Err(anyhow::anyhow!("Failed to refresh cookies"));
         }
 
@@ -155,9 +172,11 @@ impl Client {
     }
 
     pub async fn login(&mut self, email: String, password: &str) -> anyhow::Result<()> {
-        let resp = self
-            .get("/api/auth/get_login_salt?email=frederic@tinkerforge.com")
-            .await?;
+        let url = reqwest::Url::parse_with_params(
+            &format!("https://{}/api/auth/get_login_salt", self.host),
+            [("email", &email)],
+        )?;
+        let resp = self.client.get(url).send().await?;
         let login_salt: Vec<u8> = serde_json::from_str(&resp.text().await?)?;
         let argon = argon2::Argon2::new(
             argon2::Algorithm::Argon2id,
@@ -173,7 +192,10 @@ impl Client {
 
         let login_schema = LoginSchema { email, login_key };
         let resp = self
-            .post("/api/auth/login", serde_json::to_string(&login_schema)?)
+            .post(
+                "/api/auth/account_login",
+                serde_json::to_string(&login_schema)?,
+            )
             .await?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!(
@@ -181,8 +203,11 @@ impl Client {
                 resp.status().as_str()
             ));
         }
+        let session: AccountSessionResponse = serde_json::from_str(&resp.text().await?)?;
+        self.account_path = Some(format!("/api/accounts/{}", session.id));
 
-        let resp = self.get("/api/user/get_secret").await?;
+        let path = self.account_path("/user/get_secret")?;
+        let resp = self.get(&path).await?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!(
                 "Failed to get secret: {}",
@@ -219,7 +244,6 @@ impl Client {
         }
 
         self.secret = secret;
-        self.logged_in = true;
 
         Ok(())
     }
@@ -236,8 +260,9 @@ impl Client {
         let resp = self
             .client
             .get(format!(
-                "https://{}/api/charger/get_key?cid={}",
-                self.host, device
+                "https://{}{}",
+                self.host,
+                self.account_path(&format!("/charger/get_key?cid={device}"))?
             ))
             .send()
             .await?;
@@ -286,7 +311,11 @@ impl Client {
 
         let resp = self
             .client
-            .get(format!("wss://{}/api/ws?key_id={}", self.host, keys.id))
+            .get(format!(
+                "wss://{}{}",
+                self.host,
+                self.account_path(&format!("/ws?key_id={}", keys.id))?
+            ))
             .upgrade()
             .send()
             .await?;
@@ -305,7 +334,8 @@ impl Client {
     }
 
     pub async fn list_devices(&mut self) -> anyhow::Result<()> {
-        let resp = self.get("/api/charger/get_devices").await?;
+        let path = self.account_path("/charger/get_devices")?;
+        let resp = self.get(&path).await?;
         if resp.status() != reqwest::StatusCode::OK {
             return Err(anyhow::anyhow!(
                 "Failed to get devices: {}",
@@ -391,12 +421,15 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         log::debug!("Dropping client");
+        let Ok(logout_path) = self.account_path("/user/logout?logout_all=false") else {
+            return;
+        };
         let client = self.client.clone();
         let host = self.host.clone();
         let mut join_handle = self.join_handle.lock().unwrap();
         let handle = tokio::spawn(async move {
             let _ = client
-                .get(format!("https://{}/api/user/logout?logout_all=false", host))
+                .get(format!("https://{host}{logout_path}"))
                 .send()
                 .await;
             log::debug!("Logged out");

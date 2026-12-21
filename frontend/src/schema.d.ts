@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/accounts/{account_id}/auth/jwt_refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Rotate the refresh session of the account in the path. */
+        get: operations["account_jwt_refresh"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/add_with_token": {
         parameters: {
             query?: never;
@@ -121,7 +138,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Refresh the jwt-token. A valid refresh-token is needed. */
+        /** Rotate a site-wide session using its refresh token. */
         get: operations["jwt_refresh"];
         put?: never;
         post?: never;
@@ -725,6 +742,11 @@ export interface components {
     schemas: {
         AccountSessionResponse: {
             id: string;
+            /**
+             * Format: int64
+             * @description Unix timestamp in seconds after which the refresh session can no longer be used.
+             */
+            refresh_expires_at: number;
         };
         AddChargerResponseSchema: {
             charger_password: string;
@@ -948,6 +970,13 @@ export interface components {
             recovery_key: string;
             reused_secret: boolean;
         };
+        RefreshResponse: {
+            /**
+             * Format: int64
+             * @description Unix timestamp in seconds after which the new refresh session can no longer be used.
+             */
+            refresh_expires_at: number;
+        };
         RegisterSchema: {
             email: string;
             login_key: number[];
@@ -1023,6 +1052,38 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    account_jwt_refresh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Account UUID */
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description New account session cookies and refresh expiration */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RefreshResponse"];
+                };
+            };
+            /** @description The refresh token was invalid */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+        };
+    };
     add_with_token: {
         parameters: {
             query?: never;
@@ -1212,6 +1273,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description New site-wide session cookies with an empty response body */
             200: {
                 headers: {
                     [name: string]: unknown;

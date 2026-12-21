@@ -80,11 +80,13 @@ async fn main() {
         paths(
             routes::auth::login::login,
             routes::auth::login::account_login,
+            // TODO: Remove after 2027-03-21 together with migrate_session.
             routes::auth::migrate_session::migrate_session,
             routes::auth::register::register,
             routes::auth::verify::verify,
             routes::auth::generate_salt::generate_salt,
             routes::auth::jwt_refresh::jwt_refresh,
+            routes::auth::jwt_refresh::account_jwt_refresh,
             routes::auth::end_session::end_session,
             routes::auth::get_login_salt::get_login_salt,
             routes::auth::recovery::recovery,
@@ -124,6 +126,7 @@ async fn main() {
         components(schemas(
             routes::auth::login::LoginSchema,
             routes::auth::login::AccountSessionResponse,
+            routes::auth::jwt_refresh::RefreshResponse,
             routes::auth::register::RegisterSchema,
             routes::auth::recovery::RecoverySchema,
             routes::auth::resend_verification::ResendSchema,

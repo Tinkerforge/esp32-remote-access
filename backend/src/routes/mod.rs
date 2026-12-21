@@ -57,7 +57,7 @@ fn configure_account(cfg: &mut web::ServiceConfig) {
     cfg.configure(grouping::configure);
     cfg.service(
         scope("/auth")
-            .service(auth::jwt_refresh::jwt_refresh)
+            .service(auth::jwt_refresh::account_jwt_refresh)
             .service(auth::end_session::end_session),
     );
     cfg.configure(configure_relay);
@@ -79,7 +79,10 @@ mod tests {
 
     use crate::{
         routes::{
-            auth::login::{AccountSessionResponse, LoginSchema},
+            auth::{
+                jwt_refresh::{extract_token, RefreshResponse},
+                login::{AccountSessionResponse, LoginSchema},
+            },
             user::{me::UserInfo, tests::TestUser},
         },
         tests::{call_service, configure as configure_test_state},
@@ -147,6 +150,10 @@ mod tests {
             assert_eq!(resp.status(), 200);
             let cookies = session_cookies(&resp);
             let body: AccountSessionResponse = test::read_body_json(resp).await;
+            assert_eq!(
+                body.refresh_expires_at,
+                refresh_expiration(&cookies["account_refresh_token"])
+            );
 
             (body.id, cookies)
         }};
@@ -157,6 +164,13 @@ mod tests {
             .cookies()
             .map(|cookie| (cookie.name().to_owned(), cookie.into_owned()))
             .collect()
+    }
+
+    fn refresh_expiration(cookie: &Cookie) -> i64 {
+        let jwt_secret = std::env::var("JWT_SECRET").unwrap();
+        extract_token(cookie.value().to_owned(), &jwt_secret)
+            .unwrap()
+            .1 as i64
     }
 
     #[actix_web::test]
@@ -234,6 +248,11 @@ mod tests {
         for name in ["account_access_token", "account_refresh_token"] {
             assert_eq!(cookies[name].path(), Some(first_path.as_str()));
         }
+        let body: RefreshResponse = test::read_body_json(resp).await;
+        assert_eq!(
+            body.refresh_expires_at,
+            refresh_expiration(&cookies["account_refresh_token"])
+        );
         let access_token = cookies["account_access_token"].value().to_owned();
         let refresh_token = cookies["account_refresh_token"].value().to_owned();
 
