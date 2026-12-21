@@ -1,6 +1,6 @@
 import { useLocation } from "preact-iso";
 import Nav from "react-bootstrap/Nav";
-import { AppState, fetchClient, FRONTEND_URL, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, leaveAccount } from "../utils";
+import { AppState, fetchClient, FRONTEND_URL, loggedIn, invalidateActiveAccount, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, endAllAccountSessions, leaveAccount, withAccountSessionLock } from "../utils";
 import { useTranslation } from "react-i18next";
 import { Navbar } from "react-bootstrap";
 import Median from "median-js-bridge";
@@ -10,28 +10,43 @@ import { Key, Server } from "react-feather";
 import { signal } from "@preact/signals";
 import logo from "logo";
 import { deferAlert, showAlert } from "./Alert";
-import { accounts, activeAccount, removeAccount, removeAllAccounts, updateAccount } from "../accounts";
+import { accounts, activeAccount, loadAccounts, reloadAccounts, removeAccount, removeAllAccounts, updateAccount } from "../accounts";
 import { AccountMenu, ADD_ACCOUNT_QUERY_PARAM } from "./AccountSwitcher";
+import { reloadPage } from "../navigation";
 
 export const connected = signal(false);
 const accountEmail = signal("");
 
-export async function logout(logout_all: boolean) {
+// discardNewerSignIn also removes a sign-in from another tab. Use it after changes that end every session of the account.
+export async function logout(logout_all: boolean, discardNewerSignIn = false) {
     const account = activeAccount;
-    resetSecret();
+    invalidateActiveAccount();
     if (!account) {
         leaveAccount();
         return;
     }
 
-    const sessionEnded = await endSessions(account.id, logout_all);
-    const secretCleared = await clearSecretKeyFromServiceWorker(account.id).then(() => true, (e: unknown) => {
-        console.error("Failed to remove the secret key of the account:", e);
-        return false;
-    });
-    removeAccount(account.id);
+    await withAccountSessionLock(async () => {
+        const stored = loadAccounts().find((candidate) => candidate.id === account.id);
+        if (!discardNewerSignIn && (!stored || stored.session !== account.session)) {
+            if (stored && !stored.expired) {
+                reloadPage();
+            } else {
+                reloadAccounts();
+                leaveAccount();
+            }
+            return;
+        }
 
-    reportLogoutProblems(sessionEnded, secretCleared, leaveAccount());
+        const sessionEnded = await endSessions(account.id, logout_all);
+        const secretCleared = await clearSecretKeyFromServiceWorker(account.id).then(() => true, (e: unknown) => {
+            console.error("Failed to remove the secret key of the account:", e);
+            return false;
+        });
+        removeAccount(account.id);
+
+        reportLogoutProblems(sessionEnded, secretCleared, leaveAccount());
+    }, account.id);
 }
 
 async function endSessions(accountId: string, logout_all: boolean) {
@@ -40,8 +55,7 @@ async function endSessions(accountId: string, logout_all: boolean) {
     }
 
     try {
-        const { error } = await fetchClient.GET("/user/logout", {params: {query: {logout_all}}, credentials: "same-origin"});
-        if (!error) {
+        if (await endAllAccountSessions(accountId)) {
             return true;
         }
     } catch (e) {
@@ -62,19 +76,21 @@ function reportLogoutProblems(sessionEnded: boolean, secretCleared: boolean, lea
 }
 
 export async function logoutAllAccounts() {
-    const results = await Promise.all(accounts.value
-        .filter((account) => !account.expired)
-        .map((account) => endAccountSession(account.id)));
+    invalidateActiveAccount();
+    await withAccountSessionLock(async () => {
+        const results = await Promise.all(loadAccounts()
+            .filter((account) => !account.expired)
+            .map((account) => endAccountSession(account.id)));
 
-    resetSecret();
-    const secretCleared = await clearAllSecretKeysFromServiceWorker().then(() => true, (e: unknown) => {
-        console.error("Failed to remove the secret keys:", e);
-        return false;
+        const secretCleared = await clearAllSecretKeysFromServiceWorker().then(() => true, (e: unknown) => {
+            console.error("Failed to remove the secret keys:", e);
+            return false;
+        });
+        removeAllAccounts();
+        loggedIn.value = AppState.LoggedOut;
+
+        reportLogoutProblems(results.every(Boolean), secretCleared, false);
     });
-    removeAllAccounts();
-    loggedIn.value = AppState.LoggedOut;
-
-    reportLogoutProblems(results.every(Boolean), secretCleared, false);
 }
 
 export function setAppNavigation() {

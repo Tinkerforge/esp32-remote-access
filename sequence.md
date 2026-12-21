@@ -83,8 +83,18 @@ available below that path. The backend rejects tokens of other accounts there.
 Each tab shows one account, stored in session storage. New tabs open the account
 used last. Switching accounts reloads the page, so a tab never mixes decrypted
 secrets, device lists or tunnels of different accounts. Tabs synchronize added,
-removed and updated accounts through a `BroadcastChannel`. An account whose
+removed, updated and expired accounts through a `BroadcastChannel`. An account whose
 refresh session expired stays in the account list until its user signs in again.
+
+When an account is logged out, expires or is deleted, every tab showing it stops
+using it the same way. The tab zeroes and forgets the decrypted secret, closes the device
+list WebSocket, terminates tunnel workers and unloads the device interface. It
+then switches to another logged in account or shows the login page. Key reads,
+decryptions and refresh responses that finish later are ignored. Messages carry
+only account UUIDs. Because a suspended tab can miss these messages, each tab
+also compares its account with the stored account list when it becomes visible
+again and at every periodic refresh. If the account was signed in again
+elsewhere, the session ID differs and the tab reloads.
 
 `POST /api/auth/login` still issues site-wide `access_token` and
 `refresh_token` cookies with path `/` for older clients. On startup the
@@ -124,9 +134,12 @@ so deleting refresh records alone does not immediately revoke already issued
 access JWTs on other clients.
 
 The frontend refreshes the session of the account shown in a tab at a
-randomized interval of 3–5 minutes and retries API requests after a 401. Browser
-Web Locks coordinate refresh calls per account; the service worker can reuse a
-successful refresh response of an account for three minutes.
+randomized interval of 3–5 minutes and retries API requests after a 401 while
+the tab's session is still current. Browser Web Locks coordinate refresh and
+logout per account and serialize them with sign-in, including writes to account
+storage. On expiration, the detecting tab stops its connections before waiting
+for key deletion. The service worker can reuse a successful refresh response
+of an account for three minutes.
 
 ## Register a device
 
@@ -242,13 +255,14 @@ sequenceDiagram
     Browser->>Backend: GET /api/auth/generate_salt (twice)
     Note over Browser: Derive new login_key and secret_key<br/>Re-encrypt same account secret with new nonce
     Browser->>Backend: PUT /api/user/update_password<br/>old_login_key, new_login_key, new_login_salt,<br/>new_secret_nonce, new_secret_salt, new_encrypted_secret
-    Note over Backend: Validate old_login_key<br/>Hash new_login_key and update account fields
+    Note over Backend: Validate old_login_key<br/>Hash new_login_key and update account fields<br/>Delete all refresh records of the account
     Backend-->>Browser: 200 OK
-    Note over Browser: Frontend logs out all sessions; sign in with new password
+    Note over Browser: Remove the account locally, even if another tab signed in again<br/>Sign in with new password
 ```
 
-The password-update handler itself does not delete refresh tokens; the frontend
-performs logout afterward. Keeping the same account secret preserves sealed
+The password update and the deletion of every refresh record of the account
+happen in one transaction. Already issued access JWTs stay valid until they
+expire. Keeping the same account secret preserves sealed
 device data and the existing recovery file.
 
 ## Change account email

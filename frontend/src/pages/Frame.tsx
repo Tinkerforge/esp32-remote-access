@@ -2,7 +2,7 @@ import { Message, MessageType, SetupMessage } from '../types';
 import Worker from '../worker?worker';
 import { Button, Container, Row, Spinner } from 'react-bootstrap';
 import { connected, setAppNavigation } from '../components/Navbar';
-import { fetchClient, get_decrypted_secret, isDebugMode, pub_key, secret } from '../utils';
+import { fetchClient, get_decrypted_secret, isActiveAccountValid, isDebugMode, onActiveAccountInvalidated, pub_key, secret } from '../utils';
 import { activeAccount, activeApiBase, ACCOUNT_QUERY_PARAM } from '../accounts';
 import Median from "median-js-bridge";
 import i18n from '../i18n';
@@ -15,6 +15,8 @@ import { components } from '../schema';
 import { Base64 } from 'js-base64';
 import sodium from 'libsodium-wrappers';
 import { reloadPage } from '../navigation';
+
+const WORKER_CLOSE_TIMEOUT = 2000;
 
 // Extend the Window interface to include custom properties
 declare global {
@@ -72,10 +74,18 @@ class VirtualNetworkInterface {
         window.addEventListener("keydown", (e) => this.keyDownHandler(e), {signal: this.abort.signal});
     }
 
+    // The worker zeroes its copy of the secret before confirming the close.
     cancel() {
-        this.worker.postMessage("close");
-        this.worker.terminate();
         this.abort.abort();
+        const worker = this.worker;
+        const forceTerminate = setTimeout(() => worker.terminate(), WORKER_CLOSE_TIMEOUT);
+        worker.onmessage = (e) => {
+            if (e.data === "closed") {
+                clearTimeout(forceTerminate);
+                worker.terminate();
+            }
+        };
+        worker.postMessage("close");
     }
 
     private handleErrorMessage(msg: Message) {
@@ -308,13 +318,13 @@ export function Frame() {
                 await get_decrypted_secret();
             }
 
-            if (!active) return;
+            if (!active || !isActiveAccountValid()) return;
 
             const info = await fetchClient.POST("/charger/info", {
                 body: {charger: params.device},
             });
 
-            if (!active) return;
+            if (!active || !isActiveAccountValid()) return;
 
             if (info.error || !info.data) {
                 showAlert(t("not_connected"), "danger");
@@ -358,7 +368,7 @@ export function Frame() {
             connected.value = true;
         });
 
-        return () => {
+        const stopConnection = () => {
             active = false;
             clearTimeout(setupTimeout);
             if (interfaceRef.current && interfaceRef.current.cancel) {
@@ -366,6 +376,18 @@ export function Frame() {
                 interfaceRef.current.cancel();
                 interfaceRef.current = undefined;
             }
+        };
+        const removeInvalidationListener = onActiveAccountInvalidated(() => {
+            stopConnection();
+            const iframe = document.getElementById("interface") as HTMLIFrameElement | null;
+            if (iframe) {
+                iframe.src = "about:blank";
+            }
+        });
+
+        return () => {
+            removeInvalidationListener();
+            stopConnection();
             document.title = i18n.t("app_name");
             connected.value = false;
             connectedDeviceNote.value = "";

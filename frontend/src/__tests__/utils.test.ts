@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 import { reloadPage } from '../navigation';
 // Mock argon2-browser early to avoid wasm loading in test environment
 vi.mock('argon2-browser', () => ({
@@ -7,9 +7,9 @@ vi.mock('argon2-browser', () => ({
 }));
 
 const accountsMock = vi.hoisted(() => ({
-  activeAccount: { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' } as { id: string, email: string, loginSalt: string } | null,
+  activeAccount: { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' } as { id: string, email: string, loginSalt: string, session?: string } | null,
   accounts: { value: [] as { id: string, email: string, loginSalt: string, expired?: boolean }[] },
-  stored: [] as { id: string, email: string, loginSalt: string }[],
+  stored: [] as { id: string, email: string, loginSalt: string, expired?: boolean, session?: string }[],
   listeners: [] as ((event: AccountEvent) => void)[],
 }));
 
@@ -22,20 +22,24 @@ vi.mock('../accounts', () => ({
   expireAccount: vi.fn(),
   loadAccounts: vi.fn(() => accountsMock.stored),
   onAccountEvent: (listener: (event: AccountEvent) => void) => accountsMock.listeners.push(listener),
+  reloadAccounts: vi.fn(),
   switchAccount: vi.fn(),
 }));
 
 import { addAccount, expireAccount, switchAccount, type AccountEvent } from '../accounts';
 import { Message, MessageType } from '../types';
+import sodium from 'libsodium-wrappers';
+import { Base64 } from 'js-base64';
 
-// We'll load the actual utils implementation (bypassing the broad mock in test-setup)
+// We'll load the actual utils implementation (bypassing the broad mock in test-setup).
+// It is loaded for every test, since a tab stays invalidated once it stopped using its account.
 let utils: typeof import('../utils');
-beforeAll(async () => {
+async function loadUtils() {
+  accountsMock.listeners.length = 0;
   vi.resetModules();
-  // Ensure module is not mocked
   vi.doUnmock('../utils');
   utils = await vi.importActual('../utils');
-});
+}
 
 const accountOne = { id: 'account-1', email: 'one@example.com', loginSalt: 'salt' };
 const accountTwo = { id: 'account-2', email: 'two@example.com', loginSalt: 'salt' };
@@ -105,6 +109,18 @@ function refreshResponds(result: () => unknown) {
   });
 }
 
+function mockApiFetch() {
+  const fetch = vi.fn<(request: Request) => Promise<Response>>();
+  const NodeRequest = globalThis.Request;
+  vi.stubGlobal('Request', class extends NodeRequest {
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      super(typeof input === 'string' ? new URL(input, window.location.origin) : input, init);
+    }
+  });
+  vi.stubGlobal('fetch', fetch);
+  return fetch;
+}
+
 function emitAccountEvent(event: AccountEvent) {
   accountsMock.listeners.forEach((listener) => listener(event));
 }
@@ -117,18 +133,21 @@ function silenceConsole() {
 }
 
 describe('utils', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
     // Clear service worker listener between tests
     swListener = undefined;
+    accountsMock.activeAccount = accountOne;
     accountsMock.accounts.value = [];
     accountsMock.stored = [];
     window.localStorage.clear();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (navigator as any).locks = {
-      request: vi.fn((_name: string, cb: () => Promise<unknown>) => cb()),
+      request: vi.fn((_name: string, options: LockOptions | (() => Promise<unknown>), cb?: () => Promise<unknown>) =>
+        typeof options === 'function' ? options() : cb!()),
     };
+    await loadUtils();
   });
 
   describe('generate_random_bytes', () => {
@@ -264,6 +283,21 @@ describe('utils', () => {
       expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
     });
 
+    it('gives up when the service worker never becomes ready', async () => {
+      vi.useFakeTimers();
+      silenceConsole();
+      Object.defineProperty(navigator, 'serviceWorker', {
+        value: { addEventListener: vi.fn(), removeEventListener: vi.fn(), ready: new Promise(() => {}) },
+        configurable: true,
+      });
+
+      const clear = utils.clearSecretKeyFromServiceWorker('account-1');
+      const result = expect(clear).rejects.toMatch(/Timeout/);
+      await vi.advanceTimersByTimeAsync(3 * 5000);
+      await result;
+      vi.useRealTimers();
+    });
+
     it('finishes a pending deletion before reserving the secret of the account', async () => {
       window.localStorage.setItem('pendingSecretCleanup', JSON.stringify({ all: false, legacy: false, accounts: ['account-1'] }));
       const postMessage = serviceWorkerWithSecret(null);
@@ -291,8 +325,7 @@ describe('utils', () => {
     it('ends the session with the refresh cookie only', async () => {
       const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
       expect(await utils.endAccountSession('account-1')).toBe(true);
-      expect(fetchSpy).toHaveBeenCalledWith('/api/accounts/account-1/auth/end_session', { method: 'POST', credentials: 'same-origin' });
-      expect(navigator.locks.request).toHaveBeenCalledWith('refreshLock:account-1', expect.any(Function));
+      expect(fetchSpy).toHaveBeenCalledWith('/api/accounts/account-1/auth/end_session', { method: 'POST', credentials: 'same-origin', signal: expect.any(AbortSignal) });
     });
 
     it('reports a session that could not be ended', async () => {
@@ -324,6 +357,7 @@ describe('utils', () => {
     beforeEach(async () => {
       window.history.replaceState(null, '', '/');
       accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountOne];
       const navbar = await import('../components/Navbar');
       logoutSpy = vi.spyOn(navbar, 'logout').mockImplementation(async () => { /* no-op */ }) as unknown as ReturnType<typeof vi.fn>;
     });
@@ -346,6 +380,7 @@ describe('utils', () => {
       refreshResponds(() => ({ error: null, response: { status: 200 } }));
 
       await utils.refresh_access_token();
+      expect(navigator.locks.request).toHaveBeenCalledWith('accountSession', { mode: 'shared' }, expect.any(Function));
       expect(navigator.locks.request).toHaveBeenCalledWith('refreshLock:account-1', expect.any(Function));
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
       expect(logoutSpy).not.toHaveBeenCalled();
@@ -427,6 +462,27 @@ describe('utils', () => {
       vi.useRealTimers();
     });
 
+    it('waits for a slowly starting service worker instead of logging out', async () => {
+      vi.useFakeTimers();
+      try {
+        const postMessage = serviceWorkerWithSecret('SGVjcmV0');
+        (navigator.serviceWorker as unknown as { ready: Promise<unknown> }).ready = new Promise((resolve) => {
+          setTimeout(() => resolve({ active: { postMessage } }), 12_000);
+        });
+        refreshResponds(() => ({ error: null, response: { status: 200 } }));
+        utils.loggedIn.value = utils.AppState.Loading;
+
+        const refreshPromise = utils.refresh_access_token();
+        await vi.advanceTimersByTimeAsync(12_000);
+        await refreshPromise;
+
+        expect(logoutSpy).not.toHaveBeenCalled();
+        expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     describe('legacy session migration', () => {
       beforeEach(() => {
         accountsMock.activeAccount = null;
@@ -450,15 +506,8 @@ describe('utils', () => {
       }
 
       function respondToUserMe() {
-        const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        return mockApiFetch().mockResolvedValue(
           new Response(JSON.stringify({ id: 'migrated-id', email: 'legacy@example.com', name: 'n', has_old_charger: false }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
-        const NodeRequest = globalThis.Request;
-        vi.stubGlobal('Request', class extends NodeRequest {
-          constructor(input: RequestInfo | URL, init?: RequestInit) {
-            super(typeof input === 'string' ? new URL(input, window.location.origin) : input, init);
-          }
-        });
-        return fetchSpy;
       }
 
       function migrationResponds() {
@@ -473,7 +522,8 @@ describe('utils', () => {
 
         await utils.refresh_access_token();
 
-        expect(utils.publicClient.POST).toHaveBeenCalledWith('/auth/migrate_session', { credentials: 'same-origin' });
+        expect(navigator.locks.request).toHaveBeenCalledWith('accountSession', expect.any(Function));
+        expect(utils.publicClient.POST).toHaveBeenCalledWith('/auth/migrate_session', { credentials: 'same-origin', signal: expect.any(AbortSignal) });
         expect((fetchSpy.mock.calls[0][0] as Request).url).toContain('/api/accounts/migrated-id/user/me');
         expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.StoreSecret, account_id: 'migrated-id', reservation: 'reservation', data: 'legacy-key' }));
         expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: undefined, data: null });
@@ -583,6 +633,7 @@ describe('utils', () => {
         vi.useRealTimers();
 
         expect(utils.publicClient.POST).not.toHaveBeenCalled();
+        expect(navigator.locks.request).not.toHaveBeenCalledWith('accountSession', expect.any(Function));
         expect(window.localStorage.getItem('loginSalt')).toBe('legacy-salt');
         expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ClearSecret }));
         expect(addAccount).not.toHaveBeenCalled();
@@ -590,6 +641,7 @@ describe('utils', () => {
 
       it('uses an account migrated by another tab', async () => {
         accountsMock.stored = [{ id: 'migrated-id', email: 'legacy@example.com', loginSalt: 'legacy-salt' }];
+        serviceWorkerWithSecret('legacy-key');
         stubClientMethod(utils.publicClient, 'POST');
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (navigator as any).locks.request = vi.fn((_name: string, cb: () => Promise<unknown>) => {
@@ -662,6 +714,7 @@ describe('utils', () => {
 
   describe('get_decrypted_secret', () => {
     it('returns early with alert when backend error (smoke path)', async () => {
+      accountsMock.stored = [accountOne];
       stubClientMethod(utils.fetchClient, 'GET', async () => ({ data: null, error: 'err', response: { status: 500 } }));
       // We just ensure it does not throw
       await utils.get_decrypted_secret();
@@ -681,6 +734,7 @@ describe('utils', () => {
 
     it('leaves the active account when it was removed in another tab', () => {
       accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountTwo];
       accountsMock.accounts.value = [accountTwo];
       emitAccountEvent({ type: 'account-removed', accountId: 'account-1' });
       expect(switchAccount).toHaveBeenCalledWith('account-2');
@@ -688,9 +742,13 @@ describe('utils', () => {
 
     it('ignores the removal of other accounts', () => {
       accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountOne];
       utils.loggedIn.value = utils.AppState.LoggedIn;
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
       emitAccountEvent({ type: 'account-removed', accountId: 'account-2' });
       expect(switchAccount).not.toHaveBeenCalled();
+      expect(invalidated).not.toHaveBeenCalled();
       expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
     });
 
@@ -702,6 +760,7 @@ describe('utils', () => {
 
     it('keeps a logged in tab when an account was added', () => {
       accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountOne, accountTwo];
       utils.loggedIn.value = utils.AppState.LoggedIn;
       emitAccountEvent({ type: 'account-added', accountId: 'account-2' });
       expect(reloadPage).not.toHaveBeenCalled();
@@ -721,6 +780,236 @@ describe('utils', () => {
       window.dispatchEvent(new Event('appReload'));
       expect(reloadPage).toHaveBeenCalled();
       Date.now = originalNow;
+    });
+  });
+
+  describe('account invalidation', () => {
+    beforeEach(() => {
+      vi.mocked(reloadPage).mockClear();
+      accountsMock.activeAccount = accountOne;
+      accountsMock.stored = [accountOne, accountTwo];
+      accountsMock.accounts.value = [accountOne, accountTwo];
+      utils.loggedIn.value = utils.AppState.LoggedIn;
+    });
+
+    function decryptsSecret() {
+      const key = new Uint8Array([7, 7]);
+      const decrypted = new Uint8Array([1, 2, 3]);
+      vi.mocked(Base64.toUint8Array).mockReturnValueOnce(key);
+      (sodium.crypto_secretbox_open_easy as Mock).mockReturnValueOnce(decrypted);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (sodium as any).crypto_scalarmult_base = vi.fn(() => new Uint8Array([4]));
+      return { key, decrypted };
+    }
+
+    function secretResponds(result: () => unknown = () => ({ data: { secret: [1], secret_nonce: [2] }, response: { status: 200 } })) {
+      stubClientMethod(utils.fetchClient, 'GET', async (path) => path === '/user/get_secret' ? result() : undefined);
+    }
+
+    it('stops tabs using an account that expired in another tab', async () => {
+      serviceWorkerWithSecret('encoded');
+      secretResponds();
+      const { key, decrypted } = decryptsSecret();
+      await utils.get_decrypted_secret();
+      expect(utils.secret).toBe(decrypted);
+      expect(key).toEqual(new Uint8Array(2));
+
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      accountsMock.stored = [{ ...accountOne, expired: true }, accountTwo];
+      accountsMock.accounts.value = [{ ...accountOne, expired: true }, accountTwo];
+      emitAccountEvent({ type: 'account-expired', accountId: 'account-1' });
+      emitAccountEvent({ type: 'account-expired', accountId: 'account-1' });
+
+      expect(invalidated).toHaveBeenCalledTimes(1);
+      expect(utils.secret).toBeNull();
+      expect(decrypted).toEqual(new Uint8Array(3));
+      expect(switchAccount).toHaveBeenCalledTimes(1);
+      expect(switchAccount).toHaveBeenCalledWith('account-2');
+      expect(utils.isActiveAccountValid()).toBe(false);
+    });
+
+    it('keeps tabs of other accounts when an account expired', () => {
+      accountsMock.activeAccount = accountTwo;
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      accountsMock.stored = [{ ...accountOne, expired: true }, accountTwo];
+      emitAccountEvent({ type: 'account-expired', accountId: 'account-1' });
+
+      expect(invalidated).not.toHaveBeenCalled();
+      expect(switchAccount).not.toHaveBeenCalled();
+      expect(utils.loggedIn.value).toBe(utils.AppState.LoggedIn);
+    });
+
+    it('reloads a tab whose account was signed in again in another tab', () => {
+      accountsMock.activeAccount = { ...accountOne, session: 'old' };
+      accountsMock.stored = [{ ...accountOne, session: 'new' }];
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      emitAccountEvent({ type: 'account-added', accountId: 'account-1' });
+
+      expect(invalidated).toHaveBeenCalled();
+      expect(reloadPage).toHaveBeenCalled();
+      expect(switchAccount).not.toHaveBeenCalled();
+    });
+
+    it('catches up with a logout it missed while suspended', () => {
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+      accountsMock.stored = [accountTwo];
+      accountsMock.accounts.value = [accountTwo];
+      vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      expect(invalidated).toHaveBeenCalled();
+      expect(switchAccount).toHaveBeenCalledWith('account-2');
+    });
+
+    it('ignores a secret that arrives after the account was logged out', async () => {
+      const postMessage = serviceWorkerWithSecret('encoded');
+      let respond!: () => void;
+      secretResponds(() => new Promise((resolve) => {
+        respond = () => resolve({ data: { secret: [1], secret_nonce: [2] }, response: { status: 200 } });
+      }));
+      const decrypting = utils.get_decrypted_secret();
+      await vi.waitFor(() => expect(utils.fetchClient.GET).toHaveBeenCalled());
+
+      accountsMock.stored = [accountTwo];
+      emitAccountEvent({ type: 'account-removed', accountId: 'account-1' });
+      respond();
+      await decrypting;
+
+      expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.RequestSecret }));
+      expect(utils.secret).toBeNull();
+    });
+
+    it('ignores a refresh that finishes after the account was logged out', async () => {
+      serviceWorkerWithSecret('encoded');
+      let respond!: () => void;
+      refreshResponds(() => new Promise((resolve) => {
+        respond = () => resolve({ error: null, response: { status: 200 } });
+      }));
+      utils.loggedIn.value = utils.AppState.Loading;
+      const refreshing = utils.refresh_access_token();
+      await vi.waitFor(() => expect(utils.fetchClient.GET).toHaveBeenCalled());
+
+      accountsMock.stored = [];
+      accountsMock.accounts.value = [];
+      emitAccountEvent({ type: 'account-removed', accountId: 'account-1' });
+      respond();
+      await refreshing;
+
+      expect(utils.loggedIn.value).toBe(utils.AppState.LoggedOut);
+    });
+
+    it('does not expire or clear a newer sign-in when an old refresh fails', async () => {
+      const postMessage = serviceWorkerWithSecret('encoded');
+      let respond!: () => void;
+      refreshResponds(() => new Promise((resolve) => {
+        respond = () => resolve({ error: 'expired', response: { status: 401 } });
+      }));
+      const refreshing = utils.refresh_access_token();
+      await vi.waitFor(() => expect(utils.fetchClient.GET).toHaveBeenCalled());
+
+      accountsMock.stored = [{ ...accountOne, session: 'new' }];
+      respond();
+      await refreshing;
+
+      expect(expireAccount).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+      expect(reloadPage).toHaveBeenCalled();
+    });
+
+    it('invalidates the detecting tab before the service worker confirms key deletion', async () => {
+      let confirmDeletion!: () => void;
+      const postMessage = vi.fn((msg: Message) => {
+        confirmDeletion = () => answerSecretManagement(msg);
+      });
+      withServiceWorker(postMessage);
+      refreshResponds(() => ({ error: 'expired', response: { status: 401 } }));
+      const invalidated = vi.fn();
+      utils.onActiveAccountInvalidated(invalidated);
+
+      const refreshing = utils.refresh_access_token();
+      await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: MessageType.ClearSecret })));
+      expect(invalidated).toHaveBeenCalledTimes(1);
+      expect(utils.isActiveAccountValid()).toBe(false);
+      expect(switchAccount).not.toHaveBeenCalled();
+
+      confirmDeletion();
+      await refreshing;
+      expect(switchAccount).toHaveBeenCalledWith(accountTwo.id);
+    });
+  });
+
+  describe('account API retries', () => {
+    let fetch: ReturnType<typeof mockApiFetch>;
+
+    beforeEach(async () => {
+      accountsMock.stored = [accountOne];
+      fetch = mockApiFetch();
+      await loadUtils();
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('retries a 401 after refreshing the current tab session', async () => {
+      serviceWorkerWithSecret('encoded');
+      fetch.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
+      fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
+      fetch.mockResolvedValueOnce(Response.json({ email: accountOne.email }));
+
+      const result = await utils.fetchClient.GET('/user/me');
+
+      expect(result.data?.email).toBe(accountOne.email);
+      expect(fetch.mock.calls.map(([request]) => new URL(request.url).pathname)).toEqual([
+        '/api/accounts/account-1/user/me',
+        '/api/accounts/account-1/auth/jwt_refresh',
+        '/api/accounts/account-1/user/me',
+      ]);
+    });
+
+    it('returns a late 401 without refreshing an invalidated tab', async () => {
+      let respond!: (response: Response) => void;
+      fetch.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+      const request = utils.fetchClient.GET('/user/me');
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+
+      utils.invalidateActiveAccount();
+      respond(new Response('unauthorized', { status: 401 }));
+
+      expect((await request).response.status).toBe(401);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not retry the original request when invalidated during refresh', async () => {
+      let respond!: (response: Response) => void;
+      fetch.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
+      fetch.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+      const request = utils.fetchClient.GET('/user/me');
+      await vi.waitFor(() => expect(fetch.mock.calls[1]?.[0].url).toContain('/auth/jwt_refresh'));
+
+      utils.invalidateActiveAccount();
+      respond(new Response(null, { status: 200 }));
+
+      expect((await request).response.status).toBe(401);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('explicitly refreshes to revoke all sessions with an expired access cookie', async () => {
+      utils.invalidateActiveAccount();
+      fetch.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }));
+      fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
+      fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+      expect(await utils.endAllAccountSessions(accountOne.id)).toBe(true);
+      expect(fetch.mock.calls.map(([request]) => request.url.replace(window.location.origin, ''))).toEqual([
+        '/api/accounts/account-1/user/logout?logout_all=true',
+        '/api/accounts/account-1/auth/jwt_refresh',
+        '/api/accounts/account-1/user/logout?logout_all=true',
+      ]);
     });
   });
 });

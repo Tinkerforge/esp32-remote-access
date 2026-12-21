@@ -10,6 +10,7 @@ import { Message, MessageType } from "./types";
 import Median from "median-js-bridge";
 import { reloadPage } from "./navigation";
 import {
+    type Account,
     accountApiBase,
     accounts,
     activeAccount,
@@ -18,6 +19,7 @@ import {
     expireAccount,
     loadAccounts,
     onAccountEvent,
+    reloadAccounts,
     switchAccount,
 } from "./accounts";
 
@@ -89,55 +91,87 @@ export const loggedIn = signal(AppState.Loading);
 export const BACKEND = API_BASE;
 export const FRONTEND_URL = location.origin;
 
-const failedAccounts = new Set<string>();
+const ACCOUNT_SESSION_LOCK = "accountSession";
+// Requests made while holding the session lock must not hold it indefinitely.
+export const SESSION_REQUEST_TIMEOUT = 30_000;
 
 export const publicClient = createClient<paths>({baseUrl: BACKEND});
 
-export function createAccountClient(accountId: string) {
-    const client = createClient<paths>({baseUrl: accountApiBase(accountId)});
-    const authMiddleware: Middleware = {
+function retryUnauthorized(retry: (request: Request, response: Response) => Promise<Response>): Middleware {
+    return {
         async onResponse({request, response}) {
-            // Ingnore jwt refresh route since it will cause a deadlock when failing
-            if (request.url.indexOf("/jwt_refresh") !== -1) {
-                return undefined;
+            if (response.status !== 401 || new URL(request.url).pathname.endsWith("/auth/jwt_refresh")) {
+                return response;
             }
-
-            if (response.status === 401 && !failedAccounts.has(accountId)) {
-                if (accountId === activeAccount?.id) {
-                    await refresh_access_token();
-                } else {
-                    await refreshAccountSession(client, accountId);
-                }
-                return await fetch(request);
-            }
-            return response;
+            return retry(request, response);
         }
     };
-    client.use(authMiddleware);
+}
+
+// Sign-in and migration use this client while holding the exclusive session lock.
+export function createAccountClient(accountId: string) {
+    const client = createClient<paths>({baseUrl: accountApiBase(accountId)});
+    client.use(retryUnauthorized(async (request, response) => {
+        const refresh = await requestAccountRefresh(client);
+        return refresh.response.ok ? fetch(request, {signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT)}) : response;
+    }));
     return client;
 }
 
 // Bound to the account of this tab. Without an account only public routes are used.
-export const fetchClient = activeAccount ? createAccountClient(activeAccount.id) : publicClient;
-
-async function refreshAccountSession(client: typeof fetchClient, accountId: string) {
-    const resp = await window.navigator.locks.request(`refreshLock:${accountId}`, async () => {
-        return await client.GET("/auth/jwt_refresh", {credentials: "same-origin"});
-    });
-    if (resp.error && resp.response.status !== 502) {
-        failedAccounts.add(accountId);
-        expireAccount(accountId);
-        await clearSecretKeyFromServiceWorker(accountId).catch((e: unknown) => console.error("Failed to remove the secret key of an expired account:", e));
-    }
-    return resp;
+const tabAccountId = activeAccount?.id;
+export const fetchClient = tabAccountId === undefined ? publicClient : createClient<paths>({baseUrl: accountApiBase(tabAccountId)});
+if (tabAccountId !== undefined) {
+    fetchClient.use(retryUnauthorized(async (request, response) => {
+        if (activeAccountLost()) return response;
+        await refresh_access_token();
+        if (activeAccountLost()) return response;
+        return withAccountSessionLock(async () => activeAccountLost()
+            ? response
+            : fetch(request, {signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT)}), tabAccountId);
+    }));
 }
 
-// End the refresh session of an account in this browser. Returns false if the server
-// could not confirm it. Only the refresh cookie is used, so the session is not renewed.
+// Sign-in must acquire this lock before the server reveals the account ID and replaces its cookies.
+export function withAccountSessionLock<T>(operation: () => Promise<T>, accountId?: string) {
+    if (accountId === undefined) {
+        return navigator.locks.request(ACCOUNT_SESSION_LOCK, operation);
+    }
+    return navigator.locks.request(ACCOUNT_SESSION_LOCK, {mode: "shared"}, () =>
+        navigator.locks.request(`refreshLock:${accountId}`, operation));
+}
+
+function requestAccountRefresh(client: typeof fetchClient) {
+    return client.GET("/auth/jwt_refresh", {credentials: "same-origin", signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT)});
+}
+
+// Call while holding the session lock, along with the local cleanup.
+export async function endAllAccountSessions(accountId: string): Promise<boolean> {
+    const client = createClient<paths>({baseUrl: accountApiBase(accountId)});
+    const logoutAll = () => client.GET("/user/logout", {
+        params: {query: {logout_all: true}},
+        credentials: "same-origin",
+        signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
+    });
+    const {response} = await logoutAll();
+    if (response.status !== 401) return response.ok;
+
+    const refresh = await requestAccountRefresh(client);
+    if (!refresh.response.ok) return false;
+
+    const retry = await logoutAll();
+    return retry.response.ok;
+}
+
+// End this browser's refresh session while the caller holds the session lock.
+// Only the refresh cookie is used, so the session is not renewed.
 export async function endAccountSession(accountId: string): Promise<boolean> {
     try {
-        const response = await window.navigator.locks.request(`refreshLock:${accountId}`, () =>
-            fetch(`${accountApiBase(accountId)}/auth/end_session`, {method: "POST", credentials: "same-origin"}));
+        const response = await fetch(`${accountApiBase(accountId)}/auth/end_session`, {
+            method: "POST",
+            credentials: "same-origin",
+            signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
+        });
         return response.ok;
     } catch (e) {
         console.error("Failed to end the session of an account:", e);
@@ -155,6 +189,82 @@ export function leaveAccount() {
     }
     loggedIn.value = AppState.LoggedOut;
     return false;
+}
+
+let activeAccountInvalidated = false;
+const invalidationListeners = new Set<() => void>();
+
+// Called once the account of this tab can no longer be used. Returns a function to remove the listener.
+export function onActiveAccountInvalidated(listener: () => void) {
+    invalidationListeners.add(listener);
+    return () => {
+        invalidationListeners.delete(listener);
+    };
+}
+
+function storedActiveAccount() {
+    const account = activeAccount;
+    return account ? loadAccounts().find((stored) => stored.id === account.id) : undefined;
+}
+
+function isUsableSession(stored: Account | undefined) {
+    return stored !== undefined && !stored.expired && stored.session === activeAccount?.session;
+}
+
+// False once the account of this tab was logged out, expired or signed in again.
+// Results of requests that were started before must be ignored then.
+export function isActiveAccountValid() {
+    return !activeAccountInvalidated && isUsableSession(storedActiveAccount());
+}
+
+// Stops using the account of this tab: forgets its decrypted secret and closes its connections.
+// Returns false if the account was already invalidated.
+export function invalidateActiveAccount() {
+    if (!activeAccount || activeAccountInvalidated) {
+        return false;
+    }
+    activeAccountInvalidated = true;
+    resetSecret();
+    for (const listener of invalidationListeners) {
+        try {
+            listener();
+        } catch (e) {
+            console.error("Failed to stop using the account:", e);
+        }
+    }
+    return true;
+}
+
+function leaveInvalidatedAccount() {
+    if (invalidateActiveAccount()) {
+        leaveAccount();
+    }
+}
+
+// Compares this tab with the stored accounts, so a tab that missed an account event
+// while it was suspended stops using an account that was logged out or expired.
+export function reconcileActiveAccount() {
+    reloadAccounts();
+    const stored = storedActiveAccount();
+    if (!activeAccount || activeAccountInvalidated || isUsableSession(stored)) {
+        return;
+    }
+    if (stored && !stored.expired) {
+        // The account was signed in again in another tab.
+        invalidateActiveAccount();
+        reloadPage();
+    } else {
+        leaveInvalidatedAccount();
+    }
+}
+
+// Returns true and leaves the account if it can no longer be used.
+function activeAccountLost() {
+    if (isActiveAccountValid()) {
+        return false;
+    }
+    reconcileActiveAccount();
+    return true;
 }
 
 const LEGACY_LOGIN_SALT_KEY = "loginSalt";
@@ -203,20 +313,22 @@ async function migrateLegacySession(): Promise<boolean> {
         return false;
     }
 
+    // Wait for the service worker before taking the session lock, so a slow or sleeping
+    // service worker does not block sign-in, refresh and logout in other tabs.
+    // Read the key before consuming the session. If the service worker still does not
+    // answer, the migration is retried on the next load.
+    await activateServiceWorkerUpdate().catch((e: unknown) => console.warn("Failed to update service worker:", e));
+    const secretKey = await getSecretKeyFromServiceWorker().catch(() => undefined);
+    if (secretKey === undefined) {
+        return false;
+    }
+
     let migratedAccount: string | null = null;
-    await window.navigator.locks.request("accountMigration", async () => {
+    await withAccountSessionLock(async () => {
         const loginSalt = localStorage.getItem(LEGACY_LOGIN_SALT_KEY);
         if (!loginSalt) {
             // Another tab already migrated the session.
             migratedAccount = loadAccounts().find((account) => !account.expired)?.id ?? null;
-            return;
-        }
-
-        // Read the key before consuming the session. If the service worker still does not
-        // answer, the migration is retried on the next load.
-        await activateServiceWorkerUpdate().catch((e: unknown) => console.warn("Failed to update service worker:", e));
-        const secretKey = await getSecretKeyFromServiceWorker().catch(() => undefined);
-        if (secretKey === undefined) {
             return;
         }
         if (!secretKey) {
@@ -226,7 +338,10 @@ async function migrateLegacySession(): Promise<boolean> {
 
         let accountId = localStorage.getItem(MIGRATED_ACCOUNT_KEY);
         if (!accountId) {
-            const {data, response} = await publicClient.POST("/auth/migrate_session", {credentials: "same-origin"});
+            const {data, response} = await publicClient.POST("/auth/migrate_session", {
+                credentials: "same-origin",
+                signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
+            });
             if (!data) {
                 if (response.status === 401) {
                     await clearLegacySession();
@@ -238,7 +353,10 @@ async function migrateLegacySession(): Promise<boolean> {
         }
 
         const reservation = await reserveSecretKeyStorage(accountId);
-        const {data: user} = await createAccountClient(accountId).GET("/user/me", {credentials: "same-origin"});
+        const {data: user} = await createAccountClient(accountId).GET("/user/me", {
+            credentials: "same-origin",
+            signal: AbortSignal.timeout(SESSION_REQUEST_TIMEOUT),
+        });
         await storeSecretKeyInServiceWorker(accountId, secretKey, reservation);
         addAccount({id: accountId, email: user?.email ?? "", loginSalt});
         await clearLegacySession();
@@ -272,29 +390,37 @@ export async function refresh_access_token() {
         loggedIn.value = AppState.LoggedOut;
         return;
     }
+    if (activeAccountLost()) {
+        return;
+    }
 
     try {
-        const {error, response} = await refreshAccountSession(fetchClient, account.id);
+        const refreshed = await withAccountSessionLock(async () => {
+            if (activeAccountLost()) return false;
+            const {error, response} = await requestAccountRefresh(fetchClient);
+            if (activeAccountLost()) return false;
+            if (!error || response.status === 502) return true;
 
-        if (!error || response.status === 502) {
-            const hasSecret = await getSecretKeyFromServiceWorker(account.id);
-            if (!hasSecret) {
-                logout(false);
-                return;
-            }
-            loggedIn.value = AppState.LoggedIn;
-        } else {
-            resetSecret();
+            expireAccount(account.id);
+            invalidateActiveAccount();
+            await clearSecretKeyFromServiceWorker(account.id).catch((e: unknown) => console.error("Failed to remove the secret key of an expired account:", e));
             leaveAccount();
-        }
-    } catch (e) {
-        //This means we are logged in but the refresh failed
-        console.log("Failed to refresh access token:", e);
-        let hasSecret = null;
-        try {
-            hasSecret = await getSecretKeyFromServiceWorker(account.id);
-        } catch {
+            return false;
+        }, account.id);
+        if (!refreshed || activeAccountLost()) return;
+
+        const hasSecret = await getSecretKeyFromServiceWorker(account.id);
+        if (activeAccountLost()) return;
+        if (!hasSecret) {
             logout(false);
+            return;
+        }
+        loggedIn.value = AppState.LoggedIn;
+    } catch (e) {
+        console.log("Failed to refresh access token:", e);
+        if (activeAccountLost()) return;
+        const hasSecret = await getSecretKeyFromServiceWorker(account.id).catch(() => null);
+        if (activeAccountLost()) {
             return;
         }
         if (hasSecret) {
@@ -318,16 +444,16 @@ interface ServiceWorkerRequestOptions {
 }
 
 function requestFromServiceWorker(request: Omit<Message, "id">, options: ServiceWorkerRequestOptions = {}): Promise<Message> {
-    return new Promise<Message>(async (resolve, reject) => {
-        // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
-        //  null for an entire browser session
-        const registration = await navigator.serviceWorker.ready;
+    return new Promise<Message>((resolve, reject) => {
         const id = crypto.randomUUID();
+        let abandoned = false;
 
+        // The timeout also covers waiting for the registration, so callers holding a lock are not blocked forever.
         const timeout = setTimeout(() => {
             console.error(`Service Worker: No answer to ${MessageType[request.type]} within timeout.`);
             options.onTimeout?.();
             if (!options.waitWhileAppSleeps || !appSleeps || !Median.isNativeApp()) {
+                abandoned = true;
                 navigator.serviceWorker.removeEventListener('message', handleMessage);
                 reject(`Timeout waiting for the Service Worker to answer ${MessageType[request.type]}`);
             }
@@ -343,7 +469,13 @@ function requestFromServiceWorker(request: Omit<Message, "id">, options: Service
         };
 
         navigator.serviceWorker.addEventListener('message', handleMessage);
-        registration.active?.postMessage({...request, id});
+        // We dont use navigator.serviceWorker.controller here since it can be, for whatever reason,
+        //  null for an entire browser session
+        navigator.serviceWorker.ready.then((registration) => {
+            if (!abandoned) {
+                registration.active?.postMessage({...request, id});
+            }
+        });
     });
 }
 
@@ -493,6 +625,8 @@ export async function storeSecretKeyInServiceWorker(accountId: string, secretKey
 
 const secretKeyPromises = new Map<string | undefined, Promise<string | null>>();
 // Without an account the key from before multi-account support is returned.
+// Waits for the service worker to become ready, so a slow start is not mistaken for a
+// missing key. Do not call it while holding the session lock.
 export async function getSecretKeyFromServiceWorker(accountId?: string): Promise<string | null> {
     if (isSecretCleanupPending(accountId)) {
         return null;
@@ -507,10 +641,10 @@ export async function getSecretKeyFromServiceWorker(accountId?: string): Promise
             secretKeyPromises.delete(accountId);
         }
     };
-    const promise = requestFromServiceWorker(
+    const promise = navigator.serviceWorker.ready.then(() => requestFromServiceWorker(
         {type: MessageType.RequestSecret, account_id: accountId, data: null},
         {waitWhileAppSleeps: true, onTimeout: forgetPromise},
-    ).then((msg) => isSecretCleanupPending(accountId) ? null : msg.data as string | null)
+    )).then((msg) => isSecretCleanupPending(accountId) ? null : msg.data as string | null)
         .finally(forgetPromise);
     secretKeyPromises.set(accountId, promise);
 
@@ -518,27 +652,41 @@ export async function getSecretKeyFromServiceWorker(accountId?: string): Promise
 }
 
 export async function get_decrypted_secret() {
+    if (!isActiveAccountValid()) {
+        return;
+    }
     const sodium = (await import("libsodium-wrappers")).default;
     await sodium.ready;
     const t = i18n.t;
     const {data, error, response} = await fetchClient.GET("/user/get_secret", {credentials: "same-origin"});
+    if (!isActiveAccountValid()) {
+        return;
+    }
     const status = response.status;
     if (error || !data) {
         showAlert(t("chargers.loading_secret_failed", {status, response: error}), "danger");
         return;
     }
     const encoded_key = activeAccount ? await getSecretKeyFromServiceWorker(activeAccount.id) : null;
+    if (!isActiveAccountValid()) {
+        return;
+    }
     if (!encoded_key) {
         showAlert(t("chargers.loading_secret_failed", {status: 'no_key', response: 'No secretKey in service worker cache'}), "danger");
         return;
     }
     const secret_key = Base64.toUint8Array(encoded_key);
-    secret = sodium.crypto_secretbox_open_easy(new Uint8Array(data.secret), new Uint8Array(data.secret_nonce), secret_key);
-    pub_key = secret ? sodium.crypto_scalarmult_base(secret) : null;
+    try {
+        secret = sodium.crypto_secretbox_open_easy(new Uint8Array(data.secret), new Uint8Array(data.secret_nonce), secret_key);
+        pub_key = secret ? sodium.crypto_scalarmult_base(secret) : null;
+    } finally {
+        secret_key.fill(0);
+    }
 }
 
 // Forget the decrypted secret of this tab. The key stored in the service worker is kept.
 export function resetSecret() {
+    secret?.fill(0);
     secret = null;
     pub_key = null;
 }
@@ -569,21 +717,25 @@ setInterval(() => {
 
 // Sync the app state between tabs
 onAccountEvent((event) => {
-    switch (event.type) {
-        case "account-added":
-            if (!activeAccount || loggedIn.value === AppState.LoggedOut) {
-                reloadPage();
-            }
-            break;
-        case "account-removed":
-            if (event.accountId === activeAccount?.id) {
-                resetSecret();
-                leaveAccount();
-            }
-            break;
-        case "logout-all":
-            resetSecret();
-            loggedIn.value = AppState.LoggedOut;
-            break;
+    if (event.type === "logout-all") {
+        invalidateActiveAccount();
+        loggedIn.value = AppState.LoggedOut;
+    } else if (event.type === "account-added" && (!activeAccount || loggedIn.value === AppState.LoggedOut)) {
+        reloadPage();
+    } else {
+        reconcileActiveAccount();
+    }
+});
+
+// A suspended tab can miss account events.
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+        reconcileActiveAccount();
+    }
+});
+document.addEventListener("resume", reconcileActiveAccount);
+window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+        reconcileActiveAccount();
     }
 });

@@ -6,12 +6,15 @@ export interface Account {
     email: string,
     loginSalt: string,
     expired?: boolean,
+    // Changes with every login, so tabs notice that the account was signed in again.
+    session?: string,
 }
 
 export type AccountEvent =
     | { type: "account-added", accountId: string }
     | { type: "account-removed", accountId: string }
     | { type: "account-updated", accountId: string }
+    | { type: "account-expired", accountId: string }
     | { type: "logout-all" };
 
 export const API_BASE = "/api";
@@ -93,8 +96,12 @@ export const activeApiBase = activeAccount ? accountApiBase(activeAccount.id) : 
 const channel = new BroadcastChannel("accounts");
 const listeners: ((event: AccountEvent) => void)[] = [];
 
-channel.onmessage = (event: MessageEvent<AccountEvent>) => {
+export function reloadAccounts() {
     accounts.value = loadAccounts();
+}
+
+channel.onmessage = (event: MessageEvent<AccountEvent>) => {
+    reloadAccounts();
     for (const listener of listeners) {
         listener(event.data);
     }
@@ -108,31 +115,40 @@ function broadcast(event: AccountEvent) {
     channel.postMessage(event);
 }
 
-export function addAccount(account: Account) {
+export function addAccount(account: Omit<Account, "session">) {
+    const stored: Account = { ...account, session: crypto.randomUUID() };
     const list = loadAccounts();
     const index = list.findIndex((a) => a.id === account.id);
     if (index === -1) {
-        list.push(account);
+        list.push(stored);
     } else {
-        list[index] = account;
+        list[index] = stored;
     }
     storeAccounts(list);
     broadcast({ type: "account-added", accountId: account.id });
 }
 
-export function updateAccount(accountId: string, changes: Partial<Omit<Account, "id">>) {
+function changeAccount(accountId: string, changes: Partial<Omit<Account, "id" | "session">>) {
     const list = loadAccounts();
     const index = list.findIndex((a) => a.id === accountId);
     if (index === -1) {
-        return;
+        return false;
     }
     list[index] = { ...list[index], ...changes };
     storeAccounts(list);
-    broadcast({ type: "account-updated", accountId });
+    return true;
+}
+
+export function updateAccount(accountId: string, changes: Partial<Omit<Account, "id" | "session" | "expired">>) {
+    if (changeAccount(accountId, changes)) {
+        broadcast({ type: "account-updated", accountId });
+    }
 }
 
 export function expireAccount(accountId: string) {
-    updateAccount(accountId, { expired: true });
+    if (changeAccount(accountId, { expired: true })) {
+        broadcast({ type: "account-expired", accountId });
+    }
 }
 
 export function removeAccount(accountId: string) {

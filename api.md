@@ -71,7 +71,7 @@ All require an access JWT.
 | GET | `/user/me` | Current account `id`, `name`, `email`, `has_old_charger` |
 | GET | `/user/get_secret` | Encrypted account `secret`, `secret_nonce`, `secret_salt` |
 | PUT | `/user/update_user` | Update `{name, email}`; email changes start verification |
-| PUT | `/user/update_password` | Verify `old_login_key`, store new login/encrypted-secret fields |
+| PUT | `/user/update_password` | Verify `old_login_key`, store new login/encrypted-secret fields, delete all refresh sessions of the account |
 | GET | `/user/logout?logout_all=false` | Delete current refresh session and clear cookies; `true` deletes all refresh sessions |
 | DELETE | `/user/delete` | Delete account, requiring `{login_key}` |
 | POST | `/user/create_authorization_token` | Create token with `{use_once, name}`; returns 201 and token metadata |

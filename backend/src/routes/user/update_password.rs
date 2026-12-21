@@ -18,6 +18,7 @@
  */
 
 use actix_web::{put, web, HttpResponse, Responder};
+use db_connector::schema::refresh_tokens;
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,9 @@ pub async fn update_password(
                 secret_salt.eq(&data.new_secret_salt),
                 login_salt.eq(&data.new_login_salt),
             ))
+            .execute(conn)
+            .await?;
+        diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user.id)))
             .execute(conn)
             .await?;
         Ok(())
@@ -202,6 +206,20 @@ mod tests {
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
+
+        let uid = get_test_uuid(&mail).await.unwrap();
+        let mut conn = db_connector::test_connection_pool()
+            .get()
+            .await
+            .expect("Failed to get db connection");
+        let remaining: i64 = refresh_tokens::table
+            .filter(refresh_tokens::user_id.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .expect("Failed to count refresh tokens");
+        assert_eq!(remaining, 0);
+
         user.password = new_password;
         let _ = user.additional_login().await;
     }

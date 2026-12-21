@@ -2,7 +2,7 @@ import { screen, waitFor, cleanup, fireEvent, act, within } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { DeviceList } from '../Devices';
 import { StateDevice } from '../../components/device/types';
-import { fetchClient, get_decrypted_secret } from '../../utils';
+import { fetchClient, get_decrypted_secret, isActiveAccountValid, onActiveAccountInvalidated } from '../../utils';
 import { Base64 } from 'js-base64';
 import sodium from 'libsodium-wrappers';
 import { showAlert } from '../../components/Alert';
@@ -379,6 +379,32 @@ describe('Devices.tsx - DeviceList', () => {
 
     expect(closeSpy).toHaveBeenCalled();
     expect(list.stateUpdateWs).toBeNull();
+  });
+
+  it('closes the WebSocket and stops reconnecting once the account is invalidated', async () => {
+    const { list } = mountDeviceList({ loadGroupings: false });
+    await waitFor(() => expect(list.stateUpdateWs).not.toBeNull());
+    const socket = list.stateUpdateWs!;
+    const closeSpy = vi.spyOn(socket, 'close');
+
+    const invalidate = vi.mocked(onActiveAccountInvalidated).mock.lastCall![0];
+    invalidate();
+
+    expect(closeSpy).toHaveBeenCalled();
+    expect(list.stateUpdateWs).toBeNull();
+    socket.onclose?.(new CloseEvent('close'));
+    expect(list.reconnectTimeout).toBeNull();
+  });
+
+  it('does not start device updates when mounted during logout', () => {
+    vi.mocked(isActiveAccountValid).mockReturnValueOnce(false);
+
+    const { list } = mountDeviceList();
+
+    expect(list.stateUpdateWs).toBeNull();
+    expect(mockSockets()).toHaveLength(0);
+    expect(fetchClient.GET).not.toHaveBeenCalled();
+    expect(get_decrypted_secret).not.toHaveBeenCalled();
   });
 
   describe('Search functionality', () => {

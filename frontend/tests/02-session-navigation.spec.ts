@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type WebSocket } from '@playwright/test';
 import { accountMenu, login, logoutFromMenu, openAccountSettings, testPassword1, testUser1Email, testUserName1 } from './common';
 import { openTokenPage } from './token_helpers';
 
@@ -24,4 +24,26 @@ test('navigation and logout', async ({ page }) => {
 
   await logoutFromMenu(page);
   await expect(page.getByRole('button', { name: 'Login' })).toBeVisible();
+});
+
+test('logging out closes every tab of the account', async ({ page, context }) => {
+  await login(page, testUser1Email, testPassword1);
+
+  const otherTab = await context.newPage();
+  const deviceUpdates = new Promise<WebSocket>((resolve) => {
+    otherTab.on('websocket', (socket) => {
+      if (new URL(socket.url()).pathname.endsWith('/charger/get_devices')) {
+        socket.once('framereceived', () => resolve(socket));
+      }
+    });
+  });
+  await otherTab.goto(page.url());
+  const socket = await deviceUpdates;
+  expect(socket.isClosed()).toBe(false);
+  const socketClosed = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+
+  await logoutFromMenu(page);
+  await expect(page.getByRole('button', { name: 'Login', exact: true })).toBeVisible();
+  await expect(otherTab.getByRole('button', { name: 'Login', exact: true })).toBeVisible();
+  await socketClosed;
 });

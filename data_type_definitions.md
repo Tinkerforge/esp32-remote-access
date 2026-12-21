@@ -32,8 +32,10 @@ its password hash.
 The browser keeps the Base64-encoded **derived `secret_key`** of every logged in
 account in the service worker's Cache Storage (`secret-cache-v1`, key
 `secret-key/ACCOUNT_UUID`). The account list in local storage (`accounts`)
-holds each account's UUID, email and login salt. The decrypted secret and public
-key of the account shown in a tab are also held in frontend memory when needed.
+holds each account's UUID, email, login salt, whether its refresh session
+expired, and a random session ID that changes with every login. The decrypted
+secret and public key of the account shown in a tab are also held in frontend
+memory when needed.
 The service-worker cache survives worker restarts; it is not merely an in-memory
 variable. Logging out of an account clears its key.
 

@@ -4,7 +4,7 @@ import sodium from 'libsodium-wrappers';
 import { Base64 } from 'js-base64';
 import { Frame } from '../Frame';
 import { Footer, connectedDeviceNote } from '../../components/Footer';
-import { fetchClient } from '../../utils';
+import { fetchClient, isActiveAccountValid, onActiveAccountInvalidated } from '../../utils';
 import type { components } from '../../schema';
 
 vi.unmock('@preact/signals');
@@ -12,7 +12,11 @@ vi.unmock('@preact/signals');
 const { route, params, worker } = vi.hoisted(() => ({
   route: vi.fn(),
   params: { device: 'device-1', path: '' },
-  worker: { postMessage: vi.fn(), terminate: vi.fn() },
+  worker: {
+    postMessage: vi.fn(),
+    terminate: vi.fn(),
+    instances: [] as { onmessage: ((e: MessageEvent) => void) | null }[],
+  },
 }));
 
 vi.mock('preact-iso', () => ({
@@ -24,8 +28,16 @@ vi.mock('../../worker?worker', () => ({
   default: class {
     postMessage = worker.postMessage;
     terminate = worker.terminate;
+    onmessage: ((e: MessageEvent) => void) | null = null;
+    constructor() {
+      worker.instances.push(this);
+    }
   },
 }));
+
+function confirmWorkerClosed() {
+  worker.instances[worker.instances.length - 1]?.onmessage?.(new MessageEvent('message', { data: 'closed' }));
+}
 
 type ChargerInfo = components['schemas']['ChargerInfo'];
 
@@ -46,6 +58,7 @@ function View({ device = 'device-1' }: { device?: string }) {
 describe('connected device note', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    worker.instances.length = 0;
     params.device = 'device-1';
     connectedDeviceNote.value = '';
     vi.stubGlobal('navigator', {
@@ -71,6 +84,8 @@ describe('connected device note', () => {
 
     unmount();
     expect(connectedDeviceNote.value).toBe('');
+    expect(worker.postMessage).toHaveBeenCalledWith('close');
+    confirmWorkerClosed();
     expect(worker.terminate).toHaveBeenCalled();
   });
 
@@ -118,5 +133,69 @@ describe('connected device note', () => {
 
     expect(connectedDeviceNote.value).toBe('');
     expect(sodium.crypto_box_seal_open).not.toHaveBeenCalled();
+  });
+
+  it('closes the tunnel once the account is invalidated', async () => {
+    const { container } = render(<View />);
+    await screen.findByText('Support: Müller');
+
+    const invalidate = vi.mocked(onActiveAccountInvalidated).mock.lastCall![0];
+    act(() => invalidate());
+
+    expect(worker.postMessage).toHaveBeenCalledWith('close');
+    expect(worker.terminate).not.toHaveBeenCalled();
+    expect(container.querySelector('iframe')?.getAttribute('src')).toBe('about:blank');
+
+    confirmWorkerClosed();
+    expect(worker.terminate).toHaveBeenCalled();
+  });
+
+  it('terminates a worker that does not confirm the close', async () => {
+    render(<View />);
+    await screen.findByText('Support: Müller');
+    vi.useFakeTimers();
+
+    try {
+      act(() => vi.mocked(onActiveAccountInvalidated).mock.lastCall![0]());
+      expect(worker.terminate).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2000);
+      expect(worker.terminate).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not connect when the stored session changes while loading', async () => {
+    let resolveInfo!: (value: Awaited<ReturnType<typeof fetchClient.POST>>) => void;
+    vi.mocked(fetchClient.POST).mockReturnValue(new Promise(resolve => { resolveInfo = resolve; }));
+    render(<View />);
+    await waitFor(() => expect(fetchClient.POST).toHaveBeenCalled());
+
+    vi.mocked(isActiveAccountValid).mockReturnValue(false);
+    try {
+      await act(async () => {
+        resolveInfo({ data: info, response: new Response() });
+      });
+    } finally {
+      vi.mocked(isActiveAccountValid).mockReturnValue(true);
+    }
+
+    expect(worker.instances).toHaveLength(0);
+    expect(connectedDeviceNote.value).toBe('');
+  });
+
+  it('does not connect when the account is invalidated while loading', async () => {
+    let resolveInfo!: (value: Awaited<ReturnType<typeof fetchClient.POST>>) => void;
+    vi.mocked(fetchClient.POST).mockReturnValue(new Promise(resolve => { resolveInfo = resolve; }));
+    render(<View />);
+    await waitFor(() => expect(fetchClient.POST).toHaveBeenCalled());
+
+    vi.mocked(onActiveAccountInvalidated).mock.lastCall![0]();
+    await act(async () => {
+      resolveInfo({ data: info, response: new Response() });
+    });
+
+    expect(worker.postMessage).not.toHaveBeenCalled();
+    expect(connectedDeviceNote.value).toBe('');
   });
 });

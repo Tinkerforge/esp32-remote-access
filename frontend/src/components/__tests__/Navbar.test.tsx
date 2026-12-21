@@ -4,11 +4,12 @@ import * as NavbarModule from '../Navbar';
 import { connected as connectedSignal } from '../Navbar';
 import { useLocation } from 'preact-iso';
 import * as locationModule from 'preact-iso';
-import { fetchClient, AppState, loggedIn, resetSecret, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, leaveAccount } from '../../utils';
+import { fetchClient, AppState, loggedIn, invalidateActiveAccount, clearSecretKeyFromServiceWorker, clearAllSecretKeysFromServiceWorker, endAccountSession, endAllAccountSessions, leaveAccount } from '../../utils';
 import { deferAlert, showAlert } from '../Alert';
 import Median from 'median-js-bridge';
-import { removeAccount, removeAllAccounts, switchAccount, updateAccount } from '../../accounts';
+import { accounts, loadAccounts, removeAccount, removeAllAccounts, switchAccount, updateAccount } from '../../accounts';
 import { addAccountEmail } from '../AccountSwitcher';
+import { reloadPage } from '../../navigation';
 
 const { CustomNavbar } = NavbarModule;
 
@@ -34,6 +35,7 @@ vi.mock('../../accounts', async (importOriginal) => {
       { id: 'expired-id', email: 'expired@example.com', loginSalt: 'salt', expired: true },
     ]),
     activeAccount: { id: 'active-id', email: 'active@example.com', loginSalt: 'salt' },
+    loadAccounts: vi.fn(),
     removeAccount: vi.fn(),
     removeAllAccounts: vi.fn(),
     switchAccount: vi.fn(),
@@ -47,6 +49,7 @@ describe('Navbar', () => {
     vi.clearAllMocks();
     vi.mocked(fetchClient.GET).mockReset();
     vi.mocked(fetchClient.GET).mockResolvedValue({ response: new Response() });
+    vi.mocked(loadAccounts).mockReturnValue(accounts.value);
     vi.mocked(Median.isNativeApp).mockReturnValue(false);
     connectedSignal.value = false;
     addAccountEmail.value = null;
@@ -221,8 +224,8 @@ describe('Navbar', () => {
     await NavbarModule.logout(false);
 
     expect(endAccountSession).toHaveBeenCalledWith('active-id');
-    expect(fetchClient.GET).not.toHaveBeenCalledWith('/user/logout', expect.anything());
-    expect(resetSecret).toHaveBeenCalled();
+    expect(endAllAccountSessions).not.toHaveBeenCalled();
+    expect(invalidateActiveAccount).toHaveBeenCalled();
     expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
     expect(removeAccount).toHaveBeenCalledWith('active-id');
     expect(leaveAccount).toHaveBeenCalled();
@@ -254,18 +257,16 @@ describe('Navbar', () => {
   });
 
   it('logout(true) ends all sessions of the account', async () => {
-    vi.mocked(fetchClient.GET).mockResolvedValueOnce({ error: undefined, response: new Response() });
-
     await NavbarModule.logout(true);
 
-    expect(fetchClient.GET).toHaveBeenCalledWith('/user/logout', { params: { query: { logout_all: true } }, credentials: 'same-origin' });
+    expect(endAllAccountSessions).toHaveBeenCalledWith('active-id');
     expect(endAccountSession).not.toHaveBeenCalled();
     expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
     expect(removeAccount).toHaveBeenCalledWith('active-id');
   });
 
   it('logout(true) still logs out locally when ending all sessions fails', async () => {
-    vi.mocked(fetchClient.GET).mockResolvedValueOnce({ error: 'boom', response: new Response() });
+    vi.mocked(endAllAccountSessions).mockResolvedValueOnce(false);
 
     await NavbarModule.logout(true);
 
@@ -275,13 +276,36 @@ describe('Navbar', () => {
     expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
   });
 
+  it('does not end or clear a newer sign-in from a stale tab', async () => {
+    vi.mocked(loadAccounts).mockReturnValue([{ ...accounts.value[0], session: 'new' }]);
+
+    await NavbarModule.logout(true);
+
+    expect(endAllAccountSessions).not.toHaveBeenCalled();
+    expect(endAccountSession).not.toHaveBeenCalled();
+    expect(clearSecretKeyFromServiceWorker).not.toHaveBeenCalled();
+    expect(removeAccount).not.toHaveBeenCalled();
+    expect(reloadPage).toHaveBeenCalled();
+  });
+
+  it('removes a newer sign-in after a change that ended every session', async () => {
+    vi.mocked(loadAccounts).mockReturnValue([{ ...accounts.value[0], session: 'new' }]);
+
+    await NavbarModule.logout(false, true);
+
+    expect(endAccountSession).toHaveBeenCalledWith('active-id');
+    expect(clearSecretKeyFromServiceWorker).toHaveBeenCalledWith('active-id');
+    expect(removeAccount).toHaveBeenCalledWith('active-id');
+    expect(reloadPage).not.toHaveBeenCalled();
+  });
+
   it('logoutAllAccounts() ends the session of every logged in account without refreshing', async () => {
     await NavbarModule.logoutAllAccounts();
 
     expect(vi.mocked(endAccountSession).mock.calls).toEqual([['active-id'], ['other-id']]);
-    expect(fetchClient.GET).not.toHaveBeenCalledWith('/user/logout', expect.anything());
+    expect(endAllAccountSessions).not.toHaveBeenCalled();
     expect(leaveAccount).not.toHaveBeenCalled();
-    expect(resetSecret).toHaveBeenCalled();
+    expect(invalidateActiveAccount).toHaveBeenCalled();
     expect(clearAllSecretKeysFromServiceWorker).toHaveBeenCalled();
     expect(removeAllAccounts).toHaveBeenCalled();
     expect(loggedIn.value).toBe(AppState.LoggedOut);

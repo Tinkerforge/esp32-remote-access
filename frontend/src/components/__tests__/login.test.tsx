@@ -162,9 +162,11 @@ describe('Login Component', () => {
     await waitFor(() => {
       expect(switchAccount).toHaveBeenCalledWith('account-id', '/');
     });
+    expect(mockUtils.withAccountSessionLock).toHaveBeenCalledWith(expect.any(Function));
     expect(mockUtils.publicClient.POST).toHaveBeenCalledWith('/auth/account_login', {
       body: { email: 'user@example.com', login_key: [9, 10, 11] },
       credentials: 'same-origin',
+      signal: expect.any(AbortSignal),
     });
     expect(mockUtils.createAccountClient).toHaveBeenCalledWith('account-id');
     expect(mockUtils.generate_hash).toHaveBeenCalledTimes(2);
@@ -192,6 +194,17 @@ describe('Login Component', () => {
 
     await waitFor(() => {
       expect(mockAlert.showAlert).toHaveBeenCalledWith('invalidated', 'danger');
+    });
+    expect(addAccount).not.toHaveBeenCalled();
+    expect(switchAccount).not.toHaveBeenCalled();
+  });
+
+  it('releases the session lock and reports a sign-in that times out', async () => {
+    mockUtils.publicClient.POST.mockRejectedValueOnce('TimeoutError: The operation timed out.');
+    fillAndSubmit();
+
+    await waitFor(() => {
+      expect(mockAlert.showAlert).toHaveBeenCalledWith('TimeoutError: The operation timed out.', 'danger');
     });
     expect(addAccount).not.toHaveBeenCalled();
     expect(switchAccount).not.toHaveBeenCalled();

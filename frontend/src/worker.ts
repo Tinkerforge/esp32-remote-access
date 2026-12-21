@@ -140,6 +140,7 @@ self.addEventListener("message", async (e: MessageEvent) => {
 
             case "close":
                 stopConnection();
+                setup_data?.secret.fill(0);
                 self.postMessage("closed");
                 break;
 
@@ -346,8 +347,10 @@ function decrypt_keys(keys: ChargerKeys, secret: Uint8Array) {
     const web_private = sodium.crypto_box_seal_open(new Uint8Array(keys.web_private), public_key, secret);
     const decoder = new TextDecoder();
     const web_private_string = decoder.decode(web_private);
+    web_private.fill(0);
     const psk = sodium.crypto_box_seal_open(new Uint8Array(keys.psk), public_key, secret);
     const psk_string = decoder.decode(psk);
+    psk.fill(0);
 
     return {
         web_private_string,

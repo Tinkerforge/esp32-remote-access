@@ -248,7 +248,7 @@ export function User() {
         {
             const {response, error} = await fetchClient.PUT("/user/update_password", {body: payload, credentials: "same-origin"});
             if (response.status === 200) {
-                logout(true);
+                logout(false, true);
                 handleUpdatePasswordClose();
             } else {
                 showAlert(i18n.t("user.update_password_failed", {status: response.status, response: error}), "danger");
@@ -271,7 +271,7 @@ export function User() {
         });
 
         if (response.status === 200) {
-            logout(false);
+            logout(false, true);
         } else if (response.status === 400) {
             setDeleteUser({...deleteUser, password_valid: false});
         } else {

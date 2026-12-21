@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { showAlert } from "../components/Alert";
 import { Base64 } from "js-base64";
 import { Component } from "preact";
-import { fetchClient, get_decrypted_secret, pub_key, secret } from "../utils";
+import { fetchClient, get_decrypted_secret, isActiveAccountValid, onActiveAccountInvalidated, pub_key, secret } from "../utils";
 import { activeApiBase } from "../accounts";
 import { Button, Container, Spinner } from "react-bootstrap";
 import i18n from "../i18n";
@@ -33,10 +33,12 @@ function loadExpandedGroups(): Set<string> {
 export class DeviceList extends Component<Record<string, never>, DeviceListState> {
     removalDevice: StateDevice;
     stateUpdateWs: WebSocket | null;
-    isMounted: boolean;
+    // False once the list is unmounted or its account can no longer be used.
+    active: boolean;
     reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
     groupingsLoadVersion = 0;
     applyDefaultGroupingOnLoad = true;
+    removeInvalidationListener: () => void;
 
     constructor() {
         super();
@@ -75,14 +77,15 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
         };
 
         this.stateUpdateWs = null;
-        this.isMounted = true;
+        this.active = isActiveAccountValid();
+        this.removeInvalidationListener = onActiveAccountInvalidated(() => this.stopUpdates());
         this.loadGroupings();
         this.connectStateUpdateWebSocket();
         this.subscribeToLocalDiscovery();
     }
 
-    componentWillUnmount() {
-        this.isMounted = false;
+    stopUpdates() {
+        this.active = false;
         if (this.reconnectTimeout !== null) {
             clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = null;
@@ -91,6 +94,11 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
             this.stateUpdateWs.close();
             this.stateUpdateWs = null;
         }
+    }
+
+    componentWillUnmount() {
+        this.removeInvalidationListener();
+        this.stopUpdates();
         const bridge = window.tinkerforge_discovery;
         if (bridge) {
             bridge.stopDiscovery();
@@ -100,7 +108,7 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
     }
 
     async connectStateUpdateWebSocket() {
-        if (!this.isMounted) return;
+        if (!this.active || !isActiveAccountValid()) return;
         const secretReady = (secret ? Promise.resolve() : get_decrypted_secret()).then(
             () => true,
             (error) => {
@@ -117,7 +125,7 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
             this.stateUpdateWs = ws;
 
             ws.onmessage = async (event) => {
-                if (!await secretReady || !this.isMounted || this.stateUpdateWs !== ws) return;
+                if (!await secretReady || !this.active || this.stateUpdateWs !== ws) return;
 
                 try {
                     const message = JSON.parse(event.data);
@@ -156,13 +164,13 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
             ws.onclose = () => {
                 if (this.stateUpdateWs !== ws) return;
                 this.stateUpdateWs = null;
-                if (this.isMounted) {
+                if (this.active) {
                     this.reconnectTimeout = setTimeout(() => this.connectStateUpdateWebSocket(), 5000);
                 }
             };
         } catch (e) {
             console.error('Failed to create state update WebSocket:', e);
-            if (this.isMounted) {
+            if (this.active) {
                 this.reconnectTimeout = setTimeout(() => this.connectStateUpdateWebSocket(), 5000);
             }
         }
@@ -421,6 +429,7 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
     }
 
     async loadGroupings(preserveSelection = false) {
+        if (!this.active || !isActiveAccountValid()) return;
         const version = ++this.groupingsLoadVersion;
         if (!preserveSelection) this.applyDefaultGroupingOnLoad = true;
         try {
@@ -444,7 +453,7 @@ export class DeviceList extends Component<Record<string, never>, DeviceListState
 
             // Older responses must not overwrite a newer snapshot, even if
             // decrypting a previous response takes longer.
-            if (!this.isMounted || version !== this.groupingsLoadVersion) return;
+            if (!this.active || version !== this.groupingsLoadVersion) return;
             const defaultGroupingId = decryptedGroupings.find(g => g.is_default)?.id ?? null;
             const applyDefault = this.applyDefaultGroupingOnLoad;
             this.applyDefaultGroupingOnLoad = false;

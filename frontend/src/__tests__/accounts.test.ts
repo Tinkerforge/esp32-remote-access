@@ -93,11 +93,18 @@ describe('accounts', () => {
 
         accounts.addAccount(second);
         accounts.addAccount({ ...first, email: 'new@example.com' });
+        const session = accounts.loadAccounts()[0].session;
+        accounts.addAccount({ ...first, email: 'new@example.com' });
 
-        expect(accounts.loadAccounts()).toEqual([{ ...first, email: 'new@example.com' }, second]);
+        expect(accounts.loadAccounts()).toEqual([
+            { ...first, email: 'new@example.com', session: expect.any(String) },
+            { ...second, session: expect.any(String) },
+        ]);
+        expect(accounts.loadAccounts()[0].session).not.toBe(session);
         expect(accounts.accounts.value).toEqual(accounts.loadAccounts());
         await vi.waitFor(() => expect(events).toEqual([
             { type: 'account-added', accountId: second.id },
+            { type: 'account-added', accountId: first.id },
             { type: 'account-added', accountId: first.id },
         ]));
     });
@@ -109,12 +116,16 @@ describe('accounts', () => {
         accounts.updateAccount(first.id, { email: 'changed@example.com' });
         accounts.expireAccount(second.id);
         accounts.updateAccount('unknown', { email: 'x' });
+        accounts.expireAccount('unknown');
 
         expect(accounts.loadAccounts()).toEqual([
             { ...first, email: 'changed@example.com' },
             { ...second, expired: true },
         ]);
-        await vi.waitFor(() => expect(events).toHaveLength(2));
+        await vi.waitFor(() => expect(events).toEqual([
+            { type: 'account-updated', accountId: first.id },
+            { type: 'account-expired', accountId: second.id },
+        ]));
     });
 
     it('removes an account and forgets it as the selected account', async () => {

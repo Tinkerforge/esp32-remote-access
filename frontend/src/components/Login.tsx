@@ -1,7 +1,7 @@
 import { Component } from "preact";
 import Button from "react-bootstrap/Button";
 import Form from "react-bootstrap/Form";
-import { clearLegacySession, createAccountClient, publicClient, reserveSecretKeyStorage, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user } from "../utils";
+import { clearLegacySession, createAccountClient, publicClient, reserveSecretKeyStorage, storeSecretKeyInServiceWorker, generate_hash, get_salt_for_user, withAccountSessionLock, SESSION_REQUEST_TIMEOUT } from "../utils";
 import { showAlert } from "./Alert";
 import { Modal } from "react-bootstrap";
 import { useTranslation } from "react-i18next";
@@ -50,9 +50,10 @@ export class Login extends Component<LoginProps, LoginState> {
 
         this.setState({credentials_wrong: false, unverified_email: null});
 
+        const { email, password } = this.state;
         let login_salt: Uint8Array;
         try {
-            login_salt = await get_salt_for_user(this.state.email);
+            login_salt = await get_salt_for_user(email);
         } catch {
             this.setState({credentials_wrong: true});
             return;
@@ -60,14 +61,25 @@ export class Login extends Component<LoginProps, LoginState> {
 
         const loginSaltBs64 = Base64.fromUint8Array(login_salt);
 
-        const login_key = await generate_hash(this.state.password, login_salt);
+        const login_key = await generate_hash(password, login_salt);
 
         const login_schema: LoginSchema = {
-            email: this.state.email,
+            email,
             login_key: [].slice.call(login_key)
         };
 
-        const {data: session, error, response} = await publicClient.POST("/auth/account_login", {body: login_schema, credentials: "same-origin"});
+        const accountId = await withAccountSessionLock(() => this.signIn(login_schema, loginSaltBs64, password)).catch((e: unknown) => {
+            showAlert(String(e), "danger");
+            return undefined;
+        });
+        if (accountId) {
+            switchAccount(accountId, window.location.pathname + window.location.search);
+        }
+    }
+
+    private async signIn(login_schema: LoginSchema, loginSaltBs64: string, password: string) {
+        const signal = () => AbortSignal.timeout(SESSION_REQUEST_TIMEOUT);
+        const {data: session, error, response} = await publicClient.POST("/auth/account_login", {body: login_schema, credentials: "same-origin", signal: signal()});
         if (response.status === 403) {
             this.setState({unverified_email: login_schema.email});
             showAlert(i18n.t("login.verify_before_login"), "danger", "login", i18n.t("login.verify_before_login_heading"));
@@ -86,17 +98,17 @@ export class Login extends Component<LoginProps, LoginState> {
         }
 
         const accountClient = createAccountClient(session.id);
-        const {data, response: secretResponse, error: secretError} = await accountClient.GET("/user/get_secret", {credentials: "same-origin"});
+        const {data, response: secretResponse, error: secretError} = await accountClient.GET("/user/get_secret", {credentials: "same-origin", signal: signal()});
         if (200 !== secretResponse.status || !data) {
             const text = `Failed with status ${secretResponse.status}: ${secretError}`;
             showAlert(text, "danger");
             return;
         }
         const secret_salt = data.secret_salt;
-        const secret_key = await generate_hash(this.state.password, new Uint8Array(secret_salt), sodium.crypto_secretbox_KEYBYTES);
+        const secret_key = await generate_hash(password, new Uint8Array(secret_salt), sodium.crypto_secretbox_KEYBYTES);
         const encoded_key = Base64.fromUint8Array(secret_key);
 
-        const {data: user} = await accountClient.GET("/user/me", {credentials: "same-origin"});
+        const {data: user} = await accountClient.GET("/user/me", {credentials: "same-origin", signal: signal()});
 
         try {
             await storeSecretKeyInServiceWorker(session.id, encoded_key, reservation);
@@ -110,7 +122,7 @@ export class Login extends Component<LoginProps, LoginState> {
             email: user?.email ?? login_schema.email.toLowerCase(),
             loginSalt: loginSaltBs64,
         });
-        switchAccount(session.id, window.location.pathname + window.location.search);
+        return session.id;
     }
 
     render() {

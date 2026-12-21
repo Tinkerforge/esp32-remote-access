@@ -448,7 +448,7 @@ describe('User Component', () => {
         });
       });
 
-      expect(mockLogout).toHaveBeenCalledWith(true);
+      expect(mockLogout).toHaveBeenCalledWith(false, true);
     });
 
     it('handles password update error', async () => {
@@ -543,7 +543,7 @@ describe('User Component', () => {
         });
       });
 
-      expect(mockLogout).toHaveBeenCalledWith(false);
+      expect(mockLogout).toHaveBeenCalledWith(false, true);
     });
 
     it('handles invalid password for delete user', async () => {
