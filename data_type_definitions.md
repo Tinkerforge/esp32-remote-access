@@ -173,10 +173,11 @@ The WebSocket upgrade reserves a key; disconnect releases it. The key-selection
 handler refuses allocation once five keys for that device are active.
 
 The separate **management tunnel** has server-readable key material in
-`chargers`: `management_private`, `charger_pub` and `psk` are Base64 strings,
-plus the two management IP networks. Device passwords are stored as Argon2
-hashes. The browser/device remote tunnel's private key and PSK remain sealed
-while relayed through the backend.
+`chargers`: `management_private`, `charger_pub` and `psk` are Base64 strings of
+32 bytes each, plus the two management IP networks. Registration rejects a
+`charger_pub` or `psk` of any other form with HTTP 400. Device passwords are
+stored as Argon2 hashes. The browser/device remote tunnel's private key and PSK
+remain sealed while relayed through the backend.
 
 ## Device identifiers
 

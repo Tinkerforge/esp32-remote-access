@@ -647,7 +647,10 @@ mod tests {
     #[actix_web::test]
     async fn registration_notifies_existing_device_list_subscriptions() {
         use crate::routes::charger::{
-            add::{add, encode_charger_uid, tests::generate_random_keys},
+            add::{
+                add, encode_charger_uid,
+                tests::{generate_random_keys, generate_random_psk},
+            },
             add_with_token::add_with_token,
         };
         use crate::{middleware::jwt::JwtMiddleware, tests::configure};
@@ -675,7 +678,7 @@ mod tests {
             let mut body = serde_json::json!({
                 "charger": {
                     "uid": encode_charger_uid(uid), "charger_pub": keys[0].charger_public,
-                    "wg_charger_ip": "0.0.0.0/0", "wg_server_ip": "0.0.0.0/0", "psk": "",
+                    "wg_charger_ip": "0.0.0.0/0", "wg_server_ip": "0.0.0.0/0", "psk": generate_random_psk(),
                 },
                 "keys": keys, "name": "name", "note": "note",
             });

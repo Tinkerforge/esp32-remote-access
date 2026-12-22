@@ -268,6 +268,10 @@ async fn charger_exists(app_state: &web::Data<AppState>, charger_id: uuid::Uuid)
     )
 }
 
+fn decode_key(key: &str) -> Option<[u8; 32]> {
+    BASE64_STANDARD.decode(key).ok()?.try_into().ok()
+}
+
 fn match_tunnel(
     devices: Vec<Charger>,
     addr: SocketAddr,
@@ -276,26 +280,17 @@ fn match_tunnel(
 ) -> anyhow::Result<(uuid::Uuid, ManagementSocket<'static>, Vec<u8>)> {
     let mut dst = vec![0u8; data.len()];
     for device in devices.into_iter() {
-        let static_private: [u8; 32] = match BASE64_STANDARD
-            .decode(device.management_private)?
-            .try_into()
-        {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(anyhow::Error::msg(
-                    "Somehow we got an invalid server private key in the database.",
-                ))
-            }
+        let (Some(static_private), Some(peer_static_public), Some(psk)) = (
+            decode_key(&device.management_private),
+            decode_key(&device.charger_pub),
+            decode_key(&device.psk),
+        ) else {
+            log::warn!(
+                "Skipping charger {} with invalid management keys",
+                device.id
+            );
+            continue;
         };
-        let peer_static_public: [u8; 32] =
-            match BASE64_STANDARD.decode(device.charger_pub)?.try_into() {
-                Ok(v) => v,
-                Err(_) => {
-                    return Err(anyhow::Error::msg(
-                        "Somehow we got an invalid charger public key in the database.",
-                    ))
-                }
-            };
 
         let static_private = boringtun::x25519::StaticSecret::from(static_private);
         let peer_static_public = boringtun::x25519::PublicKey::from(peer_static_public);
@@ -304,12 +299,6 @@ fn match_tunnel(
             &boringtun::x25519::PublicKey::from(&static_private),
             10,
         ));
-
-        let psk = BASE64_STANDARD.decode(device.psk)?;
-        let psk = match psk.try_into() {
-            Ok(psk) => psk,
-            Err(_err) => return Err(anyhow::Error::msg("Database is corrupted")),
-        };
 
         let mut tunn = boringtun::noise::Tunn::new(
             static_private,
@@ -342,15 +331,30 @@ fn match_tunnel(
                         peer = "10.123.123.2/32".parse().unwrap();
                     }
                     _ => {
-                        return Err(anyhow::anyhow!(
-                            "firmware does not support IPv6 management tunnels"
-                        ));
+                        log::warn!(
+                            "Skipping charger {}: firmware does not support IPv6",
+                            device.id
+                        );
+                        continue;
                     }
                 }
                 ManagementSocket::new
             };
-        let mut socket = constructor(local, peer, addr, tunn, rate_limiter, udp_socket, device.id)
-            .map_err(anyhow::Error::msg)?;
+        let mut socket = match constructor(
+            local,
+            peer,
+            addr,
+            tunn,
+            rate_limiter,
+            udp_socket.clone(),
+            device.id,
+        ) {
+            Ok(socket) => socket,
+            Err(err) => {
+                log::warn!("Skipping charger {}: {err}", device.id);
+                continue;
+            }
+        };
         socket.wait_for_handshake_confirmation(&response);
 
         #[cfg(feature = "pcap-logging")]
@@ -1226,6 +1230,40 @@ mod tests {
         transport[0] = 4;
         assert!(!is_handshake_initiation(&transport));
         assert!(!is_handshake_initiation(&[]));
+    }
+
+    #[actix_web::test]
+    async fn unusable_devices_do_not_block_later_candidates() {
+        let (_, charger, init) = peer_and_charger();
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = "127.0.0.1:12345".parse().unwrap();
+        let short_key = BASE64_STANDARD.encode([33u8; 31]);
+
+        let mut unusable = Vec::new();
+        for key in ["", "no base64!", &short_key] {
+            let mut psk = charger.clone();
+            psk.psk = key.to_owned();
+            let mut public = charger.clone();
+            public.charger_pub = key.to_owned();
+            let mut private = charger.clone();
+            private.management_private = key.to_owned();
+            unusable.extend([psk, public, private]);
+        }
+        let mut mixed_addresses = charger.clone();
+        mixed_addresses.wg_server_ip = "fd00::1/64".parse().unwrap();
+        let mut legacy_ipv6 = mixed_addresses.clone();
+        legacy_ipv6.wg_charger_ip = "fd00::2/64".parse().unwrap();
+        legacy_ipv6.firmware_version = "2.13.6".to_owned();
+        legacy_ipv6.device_type = None;
+        unusable.extend([mixed_addresses, legacy_ipv6]);
+
+        for mut device in unusable {
+            device.id = uuid::Uuid::new_v4();
+            assert!(match_tunnel(vec![device.clone()], addr, &init, udp.clone()).is_err());
+            let (matched, _, _) =
+                match_tunnel(vec![device, charger.clone()], addr, &init, udp.clone()).unwrap();
+            assert_eq!(matched, charger.id);
+        }
     }
 
     #[actix_web::test]

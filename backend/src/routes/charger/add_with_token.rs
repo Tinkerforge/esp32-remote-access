@@ -34,6 +34,7 @@ fn validate_add_charger_with_token_schema(
     }
 
     validate_wg_key(&schema.charger.charger_pub)?;
+    validate_wg_key(&schema.charger.psk)?;
     validate_charger_id(&schema.charger.uid)?;
 
     Ok(())
@@ -101,13 +102,15 @@ mod tests {
             charger::{
                 add::{
                     encode_charger_uid,
-                    tests::{generate_random_keys, StoredAccess},
+                    tests::{
+                        generate_random_keys, generate_random_psk, invalid_psks, StoredAccess,
+                    },
                     AddChargerResponseSchema,
                 },
                 allow_user::UserAuth,
                 remove::tests::{remove_allowed_test_users, remove_test_device, remove_test_keys},
             },
-            user::tests::{get_test_uuid, TestUser},
+            user::tests::{get_test_uuid, random_positive_charger_id, TestUser},
         },
         tests::configure,
     };
@@ -140,7 +143,7 @@ mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -191,7 +194,7 @@ mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -214,6 +217,40 @@ mod tests {
         let body: AddChargerResponseSchema = test::read_body_json(resp).await;
         let user_uuid = get_test_uuid(&mail).await.unwrap().to_string();
         assert_eq!(body.user_id, user_uuid);
+    }
+
+    #[actix_web::test]
+    async fn invalid_psk_is_rejected() {
+        let (mut user, mail) = TestUser::random().await;
+        user.login().await;
+        let user_id = get_test_uuid(&mail).await.unwrap();
+        let auth_token = user.create_authorization_token(false).await;
+
+        let app = App::new().configure(configure).service(add_with_token);
+        let app = test::init_service(app).await;
+
+        for psk in invalid_psks() {
+            let keys = generate_random_keys();
+            let req = test::TestRequest::put()
+                .uri("/add_with_token")
+                .set_json(AddChargerWithTokenSchema {
+                    user_id: user_id.to_string(),
+                    token: auth_token.token.clone(),
+                    charger: ChargerSchema {
+                        uid: encode_charger_uid(random_positive_charger_id()),
+                        charger_pub: keys[0].charger_public.clone(),
+                        wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
+                        wg_server_ip: "0.0.0.0/0".parse().unwrap(),
+                        psk,
+                    },
+                    keys,
+                    name: String::new(),
+                    note: String::new(),
+                })
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 400);
+        }
     }
 
     #[actix_web::test]
@@ -243,7 +280,7 @@ mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -295,7 +332,7 @@ mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys: keys.clone(),
             name: String::new(),
@@ -363,7 +400,7 @@ mod tests {
                     charger_pub: keys[0].charger_public.clone(),
                     wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
                     wg_server_ip: "0.0.0.0/0".parse().unwrap(),
-                    psk: String::new(),
+                    psk: generate_random_psk(),
                 },
                 keys,
                 name: String::new(),

@@ -176,6 +176,7 @@ fn validate_add_charger_schema(schema: &AddChargerSchema) -> Result<(), Validati
     }
 
     validate_wg_key(&schema.charger.charger_pub)?;
+    validate_wg_key(&schema.charger.psk)?;
     validate_charger_id(&schema.charger.uid)?;
 
     Ok(())
@@ -534,6 +535,19 @@ pub(crate) mod tests {
         utils::generate_random_bytes,
     };
 
+    pub fn generate_random_psk() -> String {
+        BASE64_STANDARD.encode(rand::random::<[u8; 32]>())
+    }
+
+    pub fn invalid_psks() -> [String; 4] {
+        [
+            String::new(),
+            "no base64!".to_owned(),
+            BASE64_STANDARD.encode([1u8; 31]),
+            BASE64_STANDARD.encode([1u8; 33]),
+        ]
+    }
+
     pub fn generate_random_keys() -> [Keys; 5] {
         let mut keys: [MaybeUninit<Keys>; 5] = unsafe { MaybeUninit::uninit().assume_init() };
         for (i, key) in keys.iter_mut().enumerate() {
@@ -630,7 +644,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -678,7 +692,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -705,6 +719,40 @@ pub(crate) mod tests {
     }
 
     #[actix_web::test]
+    async fn invalid_psk_is_rejected() {
+        let (mut user, _) = TestUser::random().await;
+        let token = user.login().await.to_owned();
+
+        let app = App::new()
+            .configure(configure)
+            .wrap(JwtMiddleware)
+            .service(add);
+        let app = test::init_service(app).await;
+
+        for psk in invalid_psks() {
+            let keys = generate_random_keys();
+            let req = test::TestRequest::put()
+                .uri("/add")
+                .cookie(Cookie::new("access_token", token.clone()))
+                .set_json(AddChargerSchema {
+                    charger: ChargerSchema {
+                        uid: encode_charger_uid(random_positive_charger_id()),
+                        charger_pub: keys[0].charger_public.clone(),
+                        wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
+                        wg_server_ip: "0.0.0.0/0".parse().unwrap(),
+                        psk,
+                    },
+                    keys,
+                    name: String::new(),
+                    note: String::new(),
+                })
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), 400);
+        }
+    }
+
+    #[actix_web::test]
     async fn concurrent_registration_creates_one_charger() {
         use db_connector::schema::wg_keys::dsl as wg_keys;
 
@@ -722,7 +770,7 @@ pub(crate) mod tests {
                     charger_pub: keys[0].charger_public.clone(),
                     wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
                     wg_server_ip: "0.0.0.0/0".parse().unwrap(),
-                    psk: String::new(),
+                    psk: generate_random_psk(),
                 },
                 keys,
                 name: String::new(),
@@ -777,7 +825,7 @@ pub(crate) mod tests {
                 charger_pub: keys[0].charger_public.clone(),
                 wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
                 wg_server_ip: "0.0.0.0/0".parse().unwrap(),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -843,7 +891,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -929,7 +977,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -997,7 +1045,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -1064,7 +1112,7 @@ pub(crate) mod tests {
                 wg_server_ip: IpNetwork::V4(
                     Ipv4Network::new(Ipv4Addr::new(0, 0, 0, 0), 0).unwrap(),
                 ),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
@@ -1084,7 +1132,7 @@ pub(crate) mod tests {
                 charger_pub: keys[0].charger_public.clone(),
                 wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
                 wg_server_ip: "0.0.0.0/0".parse().unwrap(),
-                psk: String::new(),
+                psk: generate_random_psk(),
             },
             keys,
             name: String::new(),
