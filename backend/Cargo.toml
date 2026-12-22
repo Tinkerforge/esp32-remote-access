@@ -35,7 +35,7 @@ chrono = { version = "0.4.45", features = ["unstable-locales"] }
 actix-cors = "0.7.2"
 jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
 futures-util = "0.3.34"
-lettre = { version = "0.11.23", features = ["native-tls"] }
+lettre = { version = "0.11.26", features = ["native-tls"] }
 derive_more = "2.1.1"
 simplelog = "0.12.2"
 base64 = "0.23.1"
