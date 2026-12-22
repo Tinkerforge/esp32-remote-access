@@ -176,7 +176,7 @@ export const en = {
         "sign_in_again": "Sign in again",
         "switch_to": "Switch to {{email}}",
         "logout_session_failed": "The session could not be ended on the server. It remains valid until it expires.",
-        "logout_secret_failed": "The stored key could not be removed from this browser. Removing it will be retried automatically."
+        "logout_cleanup_failed": "The stored key could not be removed from this browser. Removing it will be retried automatically."
     },
     "register": {
         "register": "Register",

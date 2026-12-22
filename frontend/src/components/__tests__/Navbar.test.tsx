@@ -243,7 +243,7 @@ describe('Navbar', () => {
     expect(removeAccount).toHaveBeenCalledWith('active-id');
     expect(leaveAccount).toHaveBeenCalled();
     expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
-    expect(showAlert).toHaveBeenCalledWith('navbar.logout_secret_failed', 'danger');
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_cleanup_failed', 'danger');
   });
 
   it('logout() shows the problems after switching to another account', async () => {
@@ -321,7 +321,7 @@ describe('Navbar', () => {
 
     expect(removeAllAccounts).toHaveBeenCalled();
     expect(showAlert).toHaveBeenCalledWith('navbar.logout_session_failed', 'warning');
-    expect(showAlert).toHaveBeenCalledWith('navbar.logout_secret_failed', 'danger');
+    expect(showAlert).toHaveBeenCalledWith('navbar.logout_cleanup_failed', 'danger');
   });
 
   it('setAppNavigation configures sidebar via Median', async () => {

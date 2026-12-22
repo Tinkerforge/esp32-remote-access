@@ -71,7 +71,7 @@ function reportLogoutProblems(sessionEnded: boolean, secretCleared: boolean, lea
         report(i18n.t("navbar.logout_session_failed"), "warning");
     }
     if (!secretCleared) {
-        report(i18n.t("navbar.logout_secret_failed"), "danger");
+        report(i18n.t("navbar.logout_cleanup_failed"), "danger");
     }
 }
 
