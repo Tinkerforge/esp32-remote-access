@@ -66,7 +66,7 @@ These routes do not require an access JWT.
 | GET | `/auth/jwt_refresh` | Rotate the refresh session and issue new cookies; requires refresh JWT. Below `/accounts/{account_id}` returns `{refresh_expires_at}`, the site-wide route returns an empty body. A rejected session also removes the cookies, a server error keeps them |
 | POST | `/accounts/{account_id}/auth/end_session` | Delete the account's refresh session named by the refresh cookie and clear the cookies. Succeeds without a valid session |
 | GET | `/auth/start_recovery?email=...` | Email a recovery link; unknown accounts also return 200 |
-| POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation |
+| POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation. Deletes all refresh sessions and other recovery links of the account |
 | GET | `/auth/service_token` | Return `OPTIONAL_SERVICE_AUTH_TOKEN` verbatim, without authentication; unset/empty returns 500 |
 
 Email-related requests can send `X-Lang`, for example `de` or `en`.
@@ -80,7 +80,7 @@ All require an access JWT.
 | GET | `/user/me` | Current account `id`, `name`, `email`, `has_old_charger` |
 | GET | `/user/get_secret` | Encrypted account `secret`, `secret_nonce`, `secret_salt` |
 | PUT | `/user/update_user` | Update `{name, email}`; email changes start verification |
-| PUT | `/user/update_password` | Verify `old_login_key`, store new login/encrypted-secret fields, delete all refresh sessions of the account |
+| PUT | `/user/update_password` | Verify `old_login_key`, store new login/encrypted-secret fields, delete all refresh sessions and recovery links of the account |
 | GET | `/user/logout?logout_all=false` | Delete current refresh session and clear cookies; `true` deletes all refresh sessions |
 | DELETE | `/user/delete` | Delete account, requiring `{login_key}` |
 | POST | `/user/create_authorization_token` | Create token with `{use_once, name}`; returns 201 and token metadata |

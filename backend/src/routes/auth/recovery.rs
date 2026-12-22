@@ -89,6 +89,7 @@ pub async fn recovery(
         .transaction::<_, Error, _>(async |conn| {
             use db_connector::schema::allowed_users::dsl as allowed_users;
             use db_connector::schema::recovery_tokens::dsl as recovery_tokens;
+            use db_connector::schema::refresh_tokens::dsl as refresh_tokens;
             use db_connector::schema::users::dsl::*;
             use db_connector::schema::verification::dsl as verification;
             use db_connector::schema::wg_keys::dsl as wg_keys;
@@ -105,6 +106,16 @@ pub async fn recovery(
             if consumed == 0 {
                 return Err(Error::InvalidRecoveryToken);
             }
+            diesel::delete(
+                recovery_tokens::recovery_tokens.filter(recovery_tokens::user_id.eq(user_id)),
+            )
+            .execute(conn)
+            .await?;
+            diesel::delete(
+                refresh_tokens::refresh_tokens.filter(refresh_tokens::user_id.eq(user_id)),
+            )
+            .execute(conn)
+            .await?;
 
             // Grants before keys, the same order as `revoke_access`.
             let invalidated: Vec<Uuid> = if data.reused_secret {
@@ -162,6 +173,7 @@ mod tests {
     use std::str::FromStr;
 
     use actix_web::{
+        cookie::Cookie,
         http::header::ContentType,
         test::{self, TestRequest},
         App,
@@ -529,6 +541,74 @@ mod tests {
             .filter(|resp| resp.status().is_success())
             .count();
         assert_eq!(succeeded, 1);
+    }
+
+    #[actix_web::test]
+    async fn recovery_ends_sessions_and_other_recovery_links() {
+        use crate::routes::auth::jwt_refresh::jwt_refresh;
+        use db_connector::models::recovery_tokens::RecoveryToken;
+        use db_connector::schema::{authorization_tokens, recovery_tokens};
+
+        let (mut user, mail) = TestUser::random().await;
+        user.login().await;
+        user.create_authorization_token(false).await;
+        let (mut other, _) = TestUser::random().await;
+        other.login().await;
+        let uid = get_test_uuid(&mail).await.unwrap();
+        let recovery_id = start_test_recovery(&mail).await;
+        let other_link = uuid::Uuid::new_v4();
+        let pool = test_connection_pool();
+        let mut conn = pool.get().await.unwrap();
+        diesel::insert_into(recovery_tokens::table)
+            .values(RecoveryToken {
+                id: other_link,
+                user_id: uid,
+                created: chrono::Utc::now().timestamp(),
+            })
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        let app = App::new()
+            .configure(configure)
+            .service(recovery)
+            .service(jwt_refresh);
+        let app = test::init_service(app).await;
+
+        for (link, status) in [(recovery_id, 200), (other_link, 400)] {
+            let req = TestRequest::post()
+                .uri("/recovery")
+                .set_json(RecoverySchema {
+                    recovery_key: link.to_string(),
+                    new_login_key: generate_random_bytes_len(48),
+                    new_login_salt: generate_random_bytes_len(48),
+                    new_encrypted_secret: generate_random_bytes_len(48),
+                    new_secret_nonce: generate_random_bytes_len(24),
+                    new_secret_salt: generate_random_bytes_len(48),
+                    reused_secret: true,
+                })
+                .to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), status);
+        }
+
+        for (token, status) in [
+            (user.get_refresh_token(), 401),
+            (other.get_refresh_token(), 200),
+        ] {
+            let req = TestRequest::get()
+                .uri("/jwt_refresh")
+                .cookie(Cookie::new("refresh_token", token))
+                .to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), status);
+        }
+
+        let authorization_tokens: i64 = authorization_tokens::table
+            .filter(authorization_tokens::user_id.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(authorization_tokens, 1);
     }
 
     #[actix_web::test]

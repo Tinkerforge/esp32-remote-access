@@ -291,13 +291,13 @@ sequenceDiagram
     Browser->>Backend: GET /api/auth/generate_salt (twice)
     Note over Browser: Derive new login_key and secret_key<br/>Re-encrypt same account secret with new nonce
     Browser->>Backend: PUT /api/user/update_password<br/>old_login_key, new_login_key, new_login_salt,<br/>new_secret_nonce, new_secret_salt, new_encrypted_secret
-    Note over Backend: Validate old_login_key<br/>Hash new_login_key and update account fields<br/>Delete all refresh records of the account
+    Note over Backend: Validate old_login_key<br/>Hash new_login_key and update account fields<br/>Delete all refresh and recovery-token records of the account
     Backend-->>Browser: 200 OK
     Note over Browser: Remove the account locally, even if another tab signed in again<br/>Sign in with new password
 ```
 
-The password update and the deletion of every refresh record of the account
-happen in one transaction. Already issued access JWTs stay valid until they
+The password update and the deletion of every refresh and recovery-token record
+of the account happen in one transaction. Already issued access JWTs stay valid until they
 expire. Keeping the same account secret preserves sealed
 device data and the existing recovery file.
 
@@ -345,7 +345,7 @@ sequenceDiagram
     end
     Note over Browser: Encrypt selected account secret with new secret_key
     Browser->>Backend: POST /api/auth/recovery<br/>recovery_key, new key/salt/nonce/ciphertext fields, reused_secret
-    Note over Backend: Consume recovery-token record<br/>If secret changed: delete user's WG keys<br/>and mark allowed_users.valid=false<br/>Update credentials and set email_verified=true
+    Note over Backend: Consume recovery-token record<br/>Delete all refresh and other recovery-token records<br/>If secret changed: delete user's WG keys<br/>and mark allowed_users.valid=false<br/>Update credentials and set email_verified=true
     Backend-->>Browser: 200 OK
     Browser-->>User: Save recovery file; sign in with new password
 ```
@@ -355,8 +355,12 @@ are deleted by the minute-based cleanup task. The recovery handler and
 `/check_expiration` for recovery tokens check record existence, so recovery expiry
 depends on that cleanup. Verification links use a one-day expiration, checked
 directly by `/auth/verify` and `/check_expiration` even while expired registration
-rows are retained. Recovery does not itself issue login cookies or revoke refresh
-tokens.
+rows are retained.
+
+Recovery ends all sessions of the account and invalidates its other recovery
+links in the same transaction that sets the new password. Already issued access
+JWTs stay valid until they expire. Authorization tokens are kept, because they
+may be in use for provisioning. Recovery does not itself issue login cookies.
 
 ## Add or remove users/devices
 

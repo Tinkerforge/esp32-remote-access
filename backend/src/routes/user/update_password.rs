@@ -18,7 +18,7 @@
  */
 
 use actix_web::{put, web, HttpResponse, Responder};
-use db_connector::schema::refresh_tokens;
+use db_connector::schema::{recovery_tokens, refresh_tokens};
 use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,9 @@ pub async fn update_password(
         diesel::delete(refresh_tokens::table.filter(refresh_tokens::user_id.eq(user.id)))
             .execute(conn)
             .await?;
+        diesel::delete(recovery_tokens::table.filter(recovery_tokens::user_id.eq(user.id)))
+            .execute(conn)
+            .await?;
         Ok(())
     })
     .await?;
@@ -122,7 +125,10 @@ mod tests {
 
     use crate::{
         routes::{
-            auth::get_login_salt::tests::get_test_login_salt,
+            auth::{
+                get_login_salt::tests::get_test_login_salt,
+                start_recovery::tests::start_test_recovery,
+            },
             user::{
                 get_secret::tests::get_test_secret,
                 tests::{generate_random_bytes_len, get_test_uuid, hash_test_key, TestUser},
@@ -136,6 +142,7 @@ mod tests {
     async fn test_valid_password_update() {
         let (mut user, mail) = TestUser::random().await;
         let token = user.login().await.to_owned();
+        start_test_recovery(&mail).await;
 
         let login_salt = get_test_login_salt(&mail).await;
         let login_key = hash_test_key(&user.password, &login_salt, None);
@@ -219,6 +226,13 @@ mod tests {
             .await
             .expect("Failed to count refresh tokens");
         assert_eq!(remaining, 0);
+        let recovery_links: i64 = recovery_tokens::table
+            .filter(recovery_tokens::user_id.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .expect("Failed to count recovery tokens");
+        assert_eq!(recovery_links, 0);
 
         user.password = new_password;
         let _ = user.additional_login().await;
