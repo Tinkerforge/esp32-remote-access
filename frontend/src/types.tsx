@@ -15,7 +15,6 @@ export enum MessageType {
 }
 
 export interface Message {
-    receiver_id?: string,
     // Secret messages without an account refer to the key from before multi-account support.
     account_id?: string,
     type: MessageType,
@@ -63,6 +62,45 @@ export interface ResponseMessage {
     headers: [string, string][],
     body: ArrayBuffer,
 }
+
+// The sandboxed device frame (device-frame.html) announces itself to Frame.tsx with
+// DEVICE_FRAME_READY and receives a MessagePort with DEVICE_FRAME_ATTACH. All further
+// messages are DeviceFrameRequest and DeviceFrameCommand on that port.
+export const DEVICE_FRAME_READY = "device_frame_ready";
+export const DEVICE_FRAME_ATTACH = "device_frame_attach";
+
+export interface DeviceFetchRequest {
+    type: "fetch",
+    id: number,
+    method: string,
+    // Path and query on the device.
+    url: string,
+    headers: [string, string][],
+    body?: ArrayBuffer,
+    username?: string,
+    password?: string,
+}
+
+export type DeviceFrameRequest =
+    | DeviceFetchRequest
+    // The device document was written.
+    | { type: "loaded" }
+    // Start, pause or leave the inner WebSocket of the device.
+    | { type: "connect" }
+    | { type: "pause" }
+    | { type: "close" }
+    // A link to another page of the device or of this application.
+    | { type: "navigate", path: string }
+    // A link to another website.
+    | { type: "open", url: string }
+    | { type: "download_failed" };
+
+export type DeviceFrameCommand =
+    | { type: "document", html: string }
+    // Without a response the request failed.
+    | { type: "response", id: number, response?: ResponseMessage }
+    | { type: "websocket", data: string }
+    | { type: "hash", hash: string };
 
 export interface SetupMessage {
     apiBase: string,

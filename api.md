@@ -43,6 +43,12 @@ authorization-token endpoints are distinct from JWT authentication. JSON byte
 vectors are arrays of integers; fields explicitly defined as Base64 strings
 must remain strings. See [data formats](data_type_definitions.md).
 
+The frontend runs device web interfaces in sandboxed iframes without
+`allow-same-origin`, giving them an opaque origin. WebKit can still attach
+`SameSite=Strict` session cookies to requests from these frames. The API
+returns `403 Forbidden` for requests with `Origin: null` and for frame
+navigations identified by a `Sec-Fetch-Dest` value of `iframe` or `frame`.
+
 ## Account authentication routes
 
 These routes do not require an access JWT.

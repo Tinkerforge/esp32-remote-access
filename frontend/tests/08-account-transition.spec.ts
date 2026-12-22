@@ -75,14 +75,13 @@ test('an open remote access session reconnects after the charger reboots', async
   await expect(status).toBeVisible({ timeout: 45_000 });
 
   const src = (await iframe.getAttribute('src')) ?? '';
-  const tunnel = new URL(src, page.url()).pathname.split('/').slice(0, 2).join('/');
-  expect(tunnel).toMatch(/^\/wg-[^/]+$/);
+  expect(src).toMatch(/^\/device-frame\.html\?/);
   const pageUrl = page.url();
   const documentStart = await page.evaluate(() => performance.timeOrigin);
 
   let bootIdBefore: number | null = null;
   await expect.poll(async () => {
-    bootIdBefore = await readBootIdThroughTunnel(page, tunnel);
+    bootIdBefore = await readBootIdThroughTunnel(page);
     return bootIdBefore;
   }, { message: 'Read the boot ID over the open tunnel', timeout: 15_000 }).not.toBeNull();
 
@@ -95,7 +94,7 @@ test('an open remote access session reconnects after the charger reboots', async
   expect(reboot.ok(), 'The charger accepted the reboot command').toBe(true);
 
   await expect.poll(async () => {
-    const bootId = await readBootIdThroughTunnel(page, tunnel);
+    const bootId = await readBootIdThroughTunnel(page);
     return bootId !== null && bootId !== bootIdBefore;
   }, {
     message: 'The original browser tunnel responds with a new boot ID',

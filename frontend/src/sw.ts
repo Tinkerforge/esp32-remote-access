@@ -17,7 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-import { Message, MessageType, FetchMessage, ResponseMessage, SecretSweepMessage, SecretSweepResult } from "./types";
+import { Message, MessageType, SecretSweepMessage, SecretSweepResult } from "./types";
 import * as secretStorage from "./secretStorage";
 import { isValidExpiration, nowSeconds } from "./secretStorage";
 
@@ -25,8 +25,6 @@ declare const self: ServiceWorkerGlobalScope;
 declare const __BUILD_TIMESTAMP__: string;
 
 const accessTokenRefreshes = new Map<string, { time: number, response: Response }>();
-
-const pendingResolvers = new Map<string, (response: Response) => void>();
 
 // TODO: Remove after 2027-03-21. Older versions stored the keys as plain text in this cache.
 // Account keys are moved to secretStorage once their session is refreshed. Only this
@@ -276,103 +274,8 @@ async function answerSecretMessage(e: ExtendableMessageEvent, msg: Message, oper
     e.source?.postMessage(responseMsg);
 }
 
-function isIframeMessage(e: ExtendableMessageEvent): boolean {
-    const source = e.source;
-    if (source instanceof WindowClient && source.url.indexOf("wg-") !== -1) {
-        return true;
-    }
-    return false;
-}
-
-function handleWGRequest(event: FetchEvent) {
-    let url = event.request.url.replace(self.location.origin, "");
-    if (event.request.headers.has("X-Connection-Id") || url.startsWith("/wg-")) {
-        let receiverId = "";
-        let chargerId: string | null = null;
-        let accountId: string | null = null;
-        if (url.startsWith("/wg-")) {
-            url = url.replace("/wg-", "");
-            const first = url.indexOf("/");
-            receiverId = url.substring(0, first);
-            url = url.replace(receiverId, "");
-            const parsedUrl = new URL(url, self.location.origin);
-            chargerId = parsedUrl.searchParams.get("charger");
-            accountId = parsedUrl.searchParams.get("account");
-            parsedUrl.searchParams.delete("charger");
-            parsedUrl.searchParams.delete("account");
-            url = parsedUrl.pathname;
-        } else {
-            receiverId = event.request.headers.get("X-Connection-Id") as string;
-        }
-        const fetchWG = async (): Promise<Response> => {
-            if (chargerId) {
-                try {
-                    const params = new URLSearchParams({ charger: chargerId });
-                    const apiBase = accountId ? `/api/accounts/${encodeURIComponent(accountId)}` : "/api";
-                    const response = await fetch(`${apiBase}/webinterface?${params}`, {
-                        cache: "no-cache",
-                        headers: event.request.headers,
-                        signal: AbortSignal.timeout(5000),
-                    });
-                    if (response.status === 200 && response.body) {
-                        const stream = response.body.pipeThrough(new DecompressionStream("gzip"));
-                        const body = await new Response(stream).arrayBuffer();
-                        const headers = new Headers(response.headers);
-                        headers.delete("Content-Length");
-                        headers.delete("Content-Encoding");
-                        return new Response(body, {
-                            status: response.status,
-                            statusText: response.statusText,
-                            headers,
-                        });
-                    }
-                } catch {
-                    // Fall back to the device if the cached webinterface cannot be loaded.
-                }
-            }
-
-            const id = crypto.randomUUID();
-            const body = await event.request.arrayBuffer();
-            const headers: [string, string][] = [];
-            event.request.headers.forEach((val, key) => {
-                headers.push([key, val]);
-            });
-            const message: FetchMessage = {
-                method: event.request.method,
-                headers,
-                body: body.byteLength === 0 ? undefined : body,
-                url
-            };
-            const msg: Message = {
-                receiver_id: receiverId,
-                id,
-                type: MessageType.Fetch,
-                data: message
-            };
-
-            // Claim all clients again. This is needed in case a window is forced to refresh
-            // since they drop out of the service workers clients afterwards.
-            try {
-                await self.clients.claim();
-            } catch (e) {
-                console.error("Service Worker failed to claim clients:", e);
-            }
-
-            const clients = await self.clients.matchAll();
-            return new Promise(resolve => {
-                pendingResolvers.set(id, resolve);
-                for (const client of clients) {
-                    client.postMessage(msg);
-                }
-            });
-        };
-        event.respondWith(fetchWG());
-        return true;
-    }
-}
-
 function handleFetch(event: FetchEvent) {
-    if (!handleWGRequest(event) && event.request.url.indexOf("/jwt_refresh") !== -1) {
+    if (event.request.url.indexOf("/jwt_refresh") !== -1) {
         const url = event.request.url;
         const now = Date.now();
         const cached = accessTokenRefreshes.get(url);
@@ -398,11 +301,6 @@ function handleFetch(event: FetchEvent) {
 }
 
 async function handleMessage(e: ExtendableMessageEvent) {
-    if (isIframeMessage(e)) {
-        console.warn("Service Worker ignoring message from invalid origin or iframe:", e.source);
-        return;
-    }
-
     if (typeof e.data === "string" && e.data === "version") {
         e.source?.postMessage(__BUILD_TIMESTAMP__);
     }
@@ -410,25 +308,6 @@ async function handleMessage(e: ExtendableMessageEvent) {
     const msg = e.data as Message;
 
     switch (msg.type) {
-        case MessageType.FetchResponse: {
-            const resp_message = msg.data as ResponseMessage;
-            const response = new Response(
-                resp_message.body,
-                {
-                    status: resp_message.status,
-                    statusText: resp_message.statusText,
-                    headers: new Headers(resp_message.headers)
-                }
-            );
-
-            const resolver = pendingResolvers.get(msg.id as string);
-            if (resolver) {
-                pendingResolvers.delete(msg.id as string);
-                resolver(response);
-            }
-            break;
-        }
-
         case MessageType.ReserveSecret:
             await answerSecretMessage(e, msg, async () => ({
                 data: "reserved",

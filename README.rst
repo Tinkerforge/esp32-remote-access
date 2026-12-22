@@ -221,7 +221,7 @@ shown. Copy example files only if you have not already configured them.
 
    When starting the backend from ``backend/``, set
    ``WARP_CHARGER_GIT_PATH=../../warp-charger``. If a matching HTML file is
-   missing, the service worker falls back to fetching the interface from the
+   missing, the frontend falls back to fetching the interface from the
    device through the tunnel.
 
 3. Configure ``backend/.env``:

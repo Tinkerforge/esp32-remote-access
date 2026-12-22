@@ -1,4 +1,4 @@
-import { expect, Locator, Page, test } from "@playwright/test";
+import { expect, Frame, Locator, Page, test } from "@playwright/test";
 import { MailiskClient } from "mailisk";
 import { createToken, openTokenPage } from "./token_helpers";
 
@@ -119,10 +119,18 @@ export async function connectToChargerRemotely(page: Page, timeout: number) {
   }
 }
 
-export function readBootIdThroughTunnel(page: Page, tunnel: string) {
-  return page.evaluate(async (prefix) => {
+/** The sandboxed frame that shows the device web interface. */
+export function deviceFrame(page: Page) {
+  return page.frames().find((frame) => frame.url() && new URL(frame.url()).pathname === '/device-frame.html');
+}
+
+/** Read the boot ID with the requests of the device web interface, which go through its tunnel. */
+export async function readBootIdThroughTunnel(page: Page) {
+  const frame = deviceFrame(page);
+  if (!frame) return null;
+  return frame.evaluate(async () => {
     try {
-      const response = await fetch(`${prefix}/event_log/boot_id`, {
+      const response = await fetch('/event_log/boot_id', {
         cache: 'no-store',
         signal: AbortSignal.timeout(5000),
       });
@@ -134,7 +142,36 @@ export function readBootIdThroughTunnel(page: Page, tunnel: string) {
       // The tunnel is temporarily unavailable during the reboot.
     }
     return null;
-  }, tunnel);
+  }).catch(() => null);
+}
+
+type DeviceRequest = { method: string; path: string; status?: number };
+type DeviceRequestWindow = typeof window & { deviceRequests: DeviceRequest[] };
+
+/** Record the XMLHttpRequests of the device web interface. They do not reach the network. */
+export async function recordDeviceRequests(page: Page) {
+  const frame = deviceFrame(page);
+  expect(frame, 'The device web interface is shown').toBeTruthy();
+  await frame!.evaluate(() => {
+    const requests: DeviceRequest[] = [];
+    (window as DeviceRequestWindow).deviceRequests = requests;
+    const open = XMLHttpRequest.prototype.open as (this: XMLHttpRequest, ...args: unknown[]) => void;
+    XMLHttpRequest.prototype.open = function (this: XMLHttpRequest, method: string, url: string | URL, ...rest: unknown[]) {
+      const request: DeviceRequest = { method, path: new URL(String(url), location.href).pathname };
+      requests.push(request);
+      this.addEventListener('loadend', () => { request.status = this.status; });
+      open.call(this, method, url, ...rest);
+    } as typeof XMLHttpRequest.prototype.open;
+  });
+  return frame!;
+}
+
+/** Wait for a recorded request of the device web interface and return its status. */
+export async function waitForDeviceResponse(frame: Frame, method: string, path: string, timeout: number) {
+  const status = await frame.waitForFunction(({ method, path }) => (window as DeviceRequestWindow).deviceRequests
+    .find((request) => request.method === method && request.path === path && request.status !== undefined)?.status,
+  { method, path }, { timeout });
+  return await status.jsonValue() as number;
 }
 
 export async function registerAccount(page: Page, email: string, name: string, password: string) {

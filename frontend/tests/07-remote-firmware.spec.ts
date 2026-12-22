@@ -1,23 +1,13 @@
 import { stat } from 'node:fs/promises';
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import {
-  connectToChargerRemotely, login, readBootIdThroughTunnel, testPassword1, testUser1Email, testWallboxUID,
+  connectToChargerRemotely, deviceFrame, login, readBootIdThroughTunnel, recordDeviceRequests, testPassword1, testUser1Email,
+  testWallboxUID, waitForDeviceResponse,
 } from './common';
 
 const firmwarePath = process.env.TEST_FIRMWARE_PATH ?? '';
 
 test.skip(!testWallboxUID || !firmwarePath, 'Requires TEST_WALLBOX_UID and TEST_FIRMWARE_PATH');
-
-function waitForFirmwarePost(page: Page, tunnel: string, endpoint: string, timeout: number) {
-  return page.waitForResponse((response) => {
-    const request = response.request();
-    const url = new URL(response.url());
-    return url.origin === new URL(page.url()).origin && request.method() === 'POST' && (
-      url.pathname === `${tunnel}${endpoint}` ||
-      (url.pathname === endpoint && request.headers()['x-connection-id'] === tunnel.slice('/wg-'.length))
-    );
-  }, { timeout });
-}
 
 for (const mode of ['normal', 'recovery'] as const) {
   test(`upload firmware through the ${mode} remote access interface`, async ({ page }) => {
@@ -40,52 +30,49 @@ for (const mode of ['normal', 'recovery'] as const) {
     }
     await expect(device.getByRole('heading', { name: /^firmware update$/i })).toBeVisible({ timeout: 45_000 });
 
-    const src = (await iframe.getAttribute('src')) ?? '';
-    const tunnel = new URL(src, page.url()).pathname.split('/').slice(0, 2).join('/');
-    expect(tunnel).toMatch(/^\/wg-[^/]+$/);
-
-    const identity = await page.evaluate(async (prefix) => {
-      const response = await fetch(`${prefix}/info/name`, { signal: AbortSignal.timeout(5000) });
+    const identity = await deviceFrame(page)?.evaluate(async () => {
+      const response = await fetch('/info/name', { signal: AbortSignal.timeout(5000) });
       return response.ok ? (await response.json()).uid : null;
-    }, tunnel);
+    });
     expect(identity, 'The upload targets the configured test charger').toBe(testWallboxUID);
 
     let bootIdBefore: number | null = null;
     await expect.poll(async () => {
-      bootIdBefore = await readBootIdThroughTunnel(page, tunnel);
+      bootIdBefore = await readBootIdThroughTunnel(page);
       return bootIdBefore;
     }, { message: 'Read the initial boot ID through remote access', timeout: 15_000 }).not.toBeNull();
 
+    const frame = await recordDeviceRequests(page);
     const fileInput = mode === 'normal' ? device.getByLabel('Manual update') : device.locator('#firmware');
     await fileInput.setInputFiles(firmwarePath);
     const uploadButton = device.getByRole('button', {
       name: mode === 'normal' ? 'Install' : 'Upload firmware',
       exact: true,
     });
-    const upload = waitForFirmwarePost(page, tunnel, '/flash_firmware', 150_000);
-    const [response] = await Promise.all([
+    const upload = waitForDeviceResponse(frame, 'POST', '/flash_firmware', 150_000);
+    const [status] = await Promise.all([
       upload,
       (async () => {
         if (mode === 'normal') {
           const [check] = await Promise.all([
-            waitForFirmwarePost(page, tunnel, '/check_firmware', 20_000),
+            waitForDeviceResponse(frame, 'POST', '/check_firmware', 20_000),
             uploadButton.click(),
           ]);
-          if (check.status() === 400) {
+          if (check === 400) {
             const downgrade = device.getByRole('dialog').filter({ hasText: 'Firmware downgrade' });
             await downgrade.getByRole('button', { name: 'Downgrade firmware', exact: true }).click();
           } else {
-            expect(check.status(), 'The charger accepted the firmware preflight check').toBe(200);
+            expect(check, 'The charger accepted the firmware preflight check').toBe(200);
           }
         } else {
           await uploadButton.click();
         }
       })(),
     ]);
-    expect(response.status(), 'The charger accepted the firmware upload').toBe(200);
+    expect(status, 'The charger accepted the firmware upload').toBe(200);
 
     await expect.poll(async () => {
-      const bootId = await readBootIdThroughTunnel(page, tunnel);
+      const bootId = await readBootIdThroughTunnel(page);
       return bootId !== null && bootId !== bootIdBefore;
     }, {
       message: 'The original remote access tunnel responds after the firmware reboot',

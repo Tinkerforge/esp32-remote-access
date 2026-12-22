@@ -1,9 +1,20 @@
-import { Message, MessageType, SetupMessage } from '../types';
+import {
+    DEVICE_FRAME_ATTACH,
+    DEVICE_FRAME_READY,
+    DeviceFetchRequest,
+    DeviceFrameCommand,
+    DeviceFrameRequest,
+    FetchMessage,
+    Message,
+    MessageType,
+    ResponseMessage,
+    SetupMessage,
+} from '../types';
 import Worker from '../worker?worker';
 import { Button, Container, Row, Spinner } from 'react-bootstrap';
 import { connected, setAppNavigation } from '../components/Navbar';
 import { fetchClient, get_decrypted_secret, isActiveAccountValid, isDebugMode, onActiveAccountInvalidated, pub_key, secret } from '../utils';
-import { activeAccount, activeApiBase, ACCOUNT_QUERY_PARAM } from '../accounts';
+import { ACCOUNT_QUERY_PARAM, activeAccount, activeApiBase } from '../accounts';
 import Median from "median-js-bridge";
 import i18n from '../i18n';
 import { Dispatch, StateUpdater, useEffect, useState, useRef } from 'preact/hooks';
@@ -17,6 +28,13 @@ import sodium from 'libsodium-wrappers';
 import { reloadPage } from '../navigation';
 
 const WORKER_CLOSE_TIMEOUT = 2000;
+const CACHED_WEBINTERFACE_TIMEOUT = 5000;
+
+// Without allow-same-origin the device web interface runs with an opaque origin and can not
+// reach the storage, cookies or service worker of this application.
+export const DEVICE_FRAME_SANDBOX = "allow-scripts allow-forms allow-modals allow-downloads";
+const DEVICE_FRAME_URL = "/device-frame.html";
+const HTTP_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 // Extend the Window interface to include custom properties
 declare global {
@@ -29,16 +47,64 @@ interface VirtualNetworkInterfaceSetParentState {
     parentState: Dispatch<StateUpdater<Partial<FrameState>>>,
 }
 
+function isHeaderList(headers: unknown): headers is [string, string][] {
+    return Array.isArray(headers) && headers.every((header) =>
+        Array.isArray(header) && header.length === 2 && typeof header[0] === "string" && typeof header[1] === "string");
+}
+
+function isDevicePath(path: unknown): path is string {
+    return typeof path === "string" && path.startsWith("/") && !path.startsWith("//") && !path.includes("\\");
+}
+
+// Converts a request of the device frame to a request for the tunnel, or null if it is invalid.
+export function toFetchMessage(request: Partial<DeviceFetchRequest>): FetchMessage | null {
+    if (typeof request.method !== "string" || !HTTP_TOKEN.test(request.method) || !isDevicePath(request.url)
+        || !isHeaderList(request.headers) || (request.body !== undefined && !(request.body instanceof ArrayBuffer))
+        || (request.username !== undefined && typeof request.username !== "string")
+        || (request.password !== undefined && typeof request.password !== "string")) {
+        return null;
+    }
+    const url = new URL(request.url, location.origin);
+    if (url.origin !== location.origin) {
+        return null;
+    }
+    let target = url.pathname + url.search;
+    // The worker takes credentials from the URL.
+    if (request.username || request.password) {
+        url.username = request.username ?? "";
+        url.password = request.password ?? "";
+        target = url.href;
+    }
+    return {method: request.method, headers: request.headers, body: request.body, url: target};
+}
+
+function openExternal(url: unknown) {
+    if (typeof url !== "string") {
+        return;
+    }
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        return;
+    }
+    if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.origin !== location.origin) {
+        window.open(parsed.href, "_blank", "noopener,noreferrer");
+    }
+}
+
 class VirtualNetworkInterface {
     worker: Worker;
     abort: AbortController;
-    id: string;
     path: string;
     setParentState: VirtualNetworkInterfaceSetParentState;
     chargerInfo: components["schemas"]["ChargerInfo"];
     debugMode: boolean;
     timeout: ReturnType<typeof setTimeout>;
     route: (path: string, replace?: boolean) => void;
+    // Each document of the device frame gets its own port.
+    port?: MessagePort;
+    pendingFetches = new Map<string, (response: ResponseMessage) => void>();
 
     constructor(
         setParentState: VirtualNetworkInterfaceSetParentState,
@@ -56,14 +122,6 @@ class VirtualNetworkInterface {
         this.path = path ? path : "";
 
         this.worker = new Worker();
-        this.id = crypto.randomUUID();
-        navigator.serviceWorker.addEventListener("message", (e: MessageEvent) => {
-            const msg = e.data as Message;
-            if (msg.receiver_id === this.id) {
-                this.worker.postMessage(msg);
-            }
-        }, {signal: this.abort.signal});
-
         this.worker.onmessage = (e) => this.setupHandler(e);
         this.timeout = setTimeout(() => {
             this.route("/devices");
@@ -77,6 +135,9 @@ class VirtualNetworkInterface {
     // The worker zeroes its copy of the secret before confirming the close.
     cancel() {
         this.abort.abort();
+        this.port?.close();
+        this.port = undefined;
+        this.pendingFetches.clear();
         const worker = this.worker;
         const forceTerminate = setTimeout(() => worker.terminate(), WORKER_CLOSE_TIMEOUT);
         worker.onmessage = (e) => {
@@ -86,6 +147,18 @@ class VirtualNetworkInterface {
             }
         };
         worker.postMessage("close");
+    }
+
+    switchTo(hash: string) {
+        this.sendToFrame({type: "hash", hash});
+    }
+
+    private frame() {
+        return document.getElementById("interface") as HTMLIFrameElement | null;
+    }
+
+    private sendToFrame(command: DeviceFrameCommand, transfer: Transferable[] = []) {
+        this.port?.postMessage(command, transfer);
     }
 
     private handleErrorMessage(msg: Message) {
@@ -98,36 +171,140 @@ class VirtualNetworkInterface {
         this.route("/devices");
     }
 
-    // This handles Messages from the iframe/ Device-Webinterface
+    // Only the sandboxed document in the frame of this connection gets a port.
     private iframeMessageHandler(e: MessageEvent) {
-        const iframe = document.getElementById("interface") as HTMLIFrameElement;
-        if (typeof e.data !== "string") {
-            const data = e.data as Message;
-            this.handleErrorMessage(data);
+        const iframe = this.frame();
+        if (!iframe?.contentWindow || e.source !== iframe.contentWindow || e.origin !== "null" || e.data?.type !== DEVICE_FRAME_READY) {
             return;
         }
-        switch (e.data) {
-            case "initIFrame":
+        this.port?.close();
+        const channel = new MessageChannel();
+        const port = channel.port1;
+        this.port = port;
+        port.onmessage = (event) => this.handleFrameRequest(port, event.data);
+        iframe.contentWindow.postMessage({type: DEVICE_FRAME_ATTACH}, "*", [channel.port2]);
+        void this.loadDocument(port);
+    }
+
+    private handleFrameRequest(port: MessagePort, request: DeviceFrameRequest) {
+        if (port !== this.port || typeof request !== "object" || request === null) {
+            return;
+        }
+        switch (request.type) {
+            case "fetch":
+                this.forwardFetch(port, request);
+                break;
+            case "loaded":
+                clearTimeout(this.timeout);
+                this.setParentState.parentState({show_spinner: false});
+                break;
+            case "connect":
                 this.worker.postMessage("connect");
-                return;
-
-            case "webinterface_loaded":
-                if (!iframe.contentWindow) {
-                    throw new Error("IFrame contentWindow is null");
-                }
-                iframe.contentWindow.postMessage({
-                    connection_id: this.id,
-                });
-                return;
-
-            case "pauseWS":
+                break;
+            case "pause":
                 this.worker.postMessage("pauseWS");
-                return;
-
+                break;
             case "close":
                 this.route("/devices");
-                return;
+                break;
+            case "navigate":
+                this.navigate(request.path);
+                break;
+            case "open":
+                openExternal(request.url);
+                break;
+            case "download_failed":
+                showAlert(i18n.t("chargers.download_failed"), "danger");
+                break;
         }
+    }
+
+    private forwardFetch(port: MessagePort, request: DeviceFetchRequest) {
+        const message = toFetchMessage(request);
+        const id = request.id;
+        if (typeof id !== "number") {
+            return;
+        }
+        if (!message) {
+            this.sendToFrame({type: "response", id});
+            return;
+        }
+        void this.fetchFromDevice(message).then((response) => {
+            if (port === this.port) {
+                this.sendToFrame({type: "response", id, response}, [response.body]);
+            }
+        });
+    }
+
+    private fetchFromDevice(request: FetchMessage): Promise<ResponseMessage> {
+        return new Promise((resolve) => {
+            const id = crypto.randomUUID();
+            this.pendingFetches.set(id, resolve);
+            const message: Message = {type: MessageType.Fetch, id, data: request};
+            this.worker.postMessage(message, request.body ? [request.body] : []);
+        });
+    }
+
+    private async loadDocument(port: MessagePort) {
+        let html = this.path ? null : await this.cachedWebinterface();
+        if (port !== this.port) {
+            return;
+        }
+        if (html === null) {
+            const response = await this.fetchFromDevice({method: "GET", headers: [], url: `/${this.path}`});
+            html = new TextDecoder().decode(response.body);
+        }
+        if (port === this.port) {
+            this.sendToFrame({type: "document", html});
+        }
+    }
+
+    // The server keeps the web interface of each firmware version. Without it, the device serves it.
+    private async cachedWebinterface(): Promise<string | null> {
+        try {
+            const {data, response} = await fetchClient.GET("/webinterface", {
+                params: {query: {charger: this.chargerInfo.id}},
+                parseAs: "stream",
+                cache: "no-cache",
+                signal: AbortSignal.timeout(CACHED_WEBINTERFACE_TIMEOUT),
+            });
+            if (response.status !== 200 || !data) {
+                return null;
+            }
+            return await new Response(data.pipeThrough(new DecompressionStream("gzip"))).text();
+        } catch {
+            return null;
+        }
+    }
+
+    private loadFrame() {
+        const iframe = this.frame();
+        if (!iframe) {
+            return;
+        }
+        // The device web interface reads the charger to link back to it.
+        const params = this.path ? "" : `?${new URLSearchParams({charger: this.chargerInfo.id})}`;
+        iframe.src = `${DEVICE_FRAME_URL}${params}`;
+    }
+
+    private navigate(path: unknown) {
+        if (!isDevicePath(path)) {
+            return;
+        }
+        if (path === "/tokens") {
+            const url = new URL("/tokens", location.origin);
+            if (activeAccount) {
+                url.searchParams.set(ACCOUNT_QUERY_PARAM, activeAccount.id);
+            }
+            window.open(url.href, "_blank", "noopener,noreferrer");
+            return;
+        }
+        if (/^\/(devices|chargers)(\/|\?|$)/.test(path)) {
+            reloadPage();
+            return;
+        }
+        this.path = path.substring(1);
+        this.loadFrame();
     }
 
     // This waits for the Worker to be done with the setup
@@ -166,25 +343,12 @@ class VirtualNetworkInterface {
     }
 
     // This handles the Message coming from the Charger once the setup is done
-    private async handleWorkerMessage(e: MessageEvent) {
+    private handleWorkerMessage(e: MessageEvent) {
         if (typeof e.data === "string") {
             switch (e.data) {
                 case "ready":
                     this.setParentState.parentState({connection_state: ConnectionState.LoadingWebinterface});
-                    const iframe = document.getElementById("interface") as HTMLIFrameElement;
-                    const urlParamsArray: [string, string][] = [];
-                    if (!this.path) {
-                        urlParamsArray.push(['charger', this.chargerInfo.id]);
-                        if (activeAccount) {
-                            urlParamsArray.push([ACCOUNT_QUERY_PARAM, activeAccount.id]);
-                        }
-                    }
-                    const urlParams = new URLSearchParams(urlParamsArray);
-                    iframe.src = `/wg-${this.id}/${this.path}?${urlParams.toString()}`;
-                    iframe.addEventListener("load", () => {
-                        clearTimeout(this.timeout);
-                        this.setParentState.parentState({show_spinner: false});
-                    });
+                    this.loadFrame();
                     break;
                 case "closed":
                     this.worker.terminate();
@@ -202,12 +366,9 @@ class VirtualNetworkInterface {
             const msg = e.data as Message;
             switch (msg.type) {
                 case MessageType.Websocket:
-                    const iframe = document.getElementById("interface") as HTMLIFrameElement;
-                    const window = iframe.contentWindow;
-                    if (!window) {
-                        throw new Error("IFrame contentWindow is null");
+                    if (typeof msg.data === "string") {
+                        this.sendToFrame({type: "websocket", data: msg.data});
                     }
-                    window.postMessage(msg.data);
                     break;
 
                 case MessageType.FileDownload:
@@ -232,10 +393,14 @@ class VirtualNetworkInterface {
                     }
                     break;
 
-                case MessageType.FetchResponse:
-                    const controller = await navigator.serviceWorker.ready;
-                    controller.active?.postMessage(msg);
+                case MessageType.FetchResponse: {
+                    const resolve = this.pendingFetches.get(msg.id as string);
+                    if (resolve) {
+                        this.pendingFetches.delete(msg.id as string);
+                        resolve(msg.data as ResponseMessage);
+                    }
                     break;
+                }
 
                 case MessageType.Error:
                     this.handleErrorMessage(msg);
@@ -248,8 +413,7 @@ class VirtualNetworkInterface {
         if (e.ctrlKey && e.altKey && e.code === "KeyP") {
             this.worker.postMessage("download");
         } else if (e.ctrlKey && e.altKey && e.shiftKey && e.code === "KeyR") {
-            const iframe = document.getElementById("interface") as HTMLIFrameElement;
-            iframe.src = `/wg-${this.id}/recovery`;
+            this.navigate("/recovery");
         }
     }
 }
@@ -303,11 +467,7 @@ export function Frame() {
 
         // this is used by the app to change location via the native app menu.
         window.switchTo = (hash: string) => {
-            const frame = document.getElementById("interface") as HTMLIFrameElement;
-
-            // the iframe always has a contentWindow
-            const frame_window = frame.contentWindow as Window;
-            frame_window.location.hash = hash;
+            interfaceRef.current?.switchTo(hash);
         }
 
         let active = true;
@@ -356,14 +516,6 @@ export function Frame() {
                 const name = sodium.to_string(decryptedName);
                 document.title = name;
             }
-
-            const iframe = document.getElementById("interface") as HTMLIFrameElement;
-            iframe.addEventListener("load", (v) => {
-                const iframeSrc = (v.target as HTMLIFrameElement).contentWindow?.location.href;
-                if (iframeSrc?.includes("devices")) {
-                    reloadPage();
-                }
-            });
 
             connected.value = true;
         });
@@ -426,6 +578,7 @@ export function Frame() {
                     hidden={state.show_spinner}
                     width="100%"
                     height="100%"
+                    sandbox={DEVICE_FRAME_SANDBOX}
                     id="interface" />
             </Row>
             {downLoadButton}

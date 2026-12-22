@@ -31,12 +31,13 @@ use tokio::net::UdpSocket;
 use actix_files::{Files, NamedFile};
 use actix_web::{
     dev::{fn_service, ServiceRequest, ServiceResponse},
-    middleware::{Compress, Logger},
+    middleware::{from_fn, Compress, Logger},
     web, App, HttpServer,
 };
 pub use backend::*;
 use backend::{
-    models::session_scope::API_PREFIX, rate_limit::IPRateLimiter, utils::get_connection,
+    middleware::device_frame::reject_device_frames, models::session_scope::API_PREFIX,
+    rate_limit::IPRateLimiter, utils::get_connection,
 };
 
 use db_connector::{get_connection_pool, run_migrations};
@@ -241,7 +242,11 @@ async fn main() -> std::io::Result<()> {
             .app_data(http_device_ratelimiter.clone())
             .app_data(general_ratelimiter.clone())
             .app_data(bridge_state.clone())
-            .service(web::scope(API_PREFIX).configure(routes::configure))
+            .service(
+                web::scope(API_PREFIX)
+                    .wrap(from_fn(reject_device_frames))
+                    .configure(routes::configure),
+            )
             .service(
                 Files::new("/", &static_dir)
                     .index_file("index.html")

@@ -113,6 +113,7 @@ export const en = {
         "not_connected": "The device is currently not reachable. If the problem persists, please check your internet connection and the device's connection to the internet.",
         "connecting": "Connecting",
         "loading_webinterface": "Loading webinterface",
+        "download_failed": "Could not download the file from the device. Please try again.",
         "invalid_key": "The keys saved on the device seem to be corrupted. If the error persists, remove the device and add it again.",
         "websocket_parse_error": "Failed to parse device update from server.",
         "connection_timeout": "Timeout",

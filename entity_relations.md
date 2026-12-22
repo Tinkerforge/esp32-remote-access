@@ -32,35 +32,46 @@ user's public key. Management keys are available to the backend. See
 
 ## Browser request path
 
-`Frame.tsx` owns an iframe and a dedicated worker for the selected device.
-`sw.ts` is the service worker registered as `/sw.js`; it intercepts `/wg-...`
-requests and requests tagged with `X-Connection-Id`. Messages contain request
-IDs and connection IDs so the frame can route them to the correct worker.
+`Frame.tsx` owns an iframe and a dedicated worker for the selected device. The
+iframe loads `device-frame.html` with `sandbox` set without `allow-same-origin`,
+so the device web interface runs with an opaque origin. It can not read the
+application's storage, IndexedDB secrets or cookies, its service worker, the
+application document or other device frames. The page's Content Security
+Policy blocks network requests except `data:` and `blob:` URLs, and the backend
+rejects API requests with `Origin: null` or from frames.
+
+`deviceFrame.ts` runs in that page. It announces itself to `Frame.tsx`, which
+answers only its own frame and transfers a new `MessagePort` for every document
+of the frame. The device HTML is then written into the sandboxed document.
+`deviceFrame.ts` replaces `fetch`, `XMLHttpRequest` and `window.parent` of the
+device interface, so its requests, its inner WebSocket and its parent messages
+use the port. Links to the application or other device pages, downloads and
+links to other websites are passed on as well. `Frame.tsx` validates every
+message and forwards requests only to the worker of that frame.
 
 ```mermaid
 flowchart TD
-    Iframe["Device web interface in iframe"] -->|"Fetch /wg-CONNECTION/... or X-Connection-Id"| SW["Service worker: sw.ts"]
-    SW -->|"Fetch message"| Frame["Frame.tsx"]
-    Frame -->|"Forward matching connection ID"| Worker["Dedicated worker: worker.ts"]
+    Iframe["Device web interface in sandboxed iframe<br/>device-frame.html + deviceFrame.ts"] -->|"MessagePort: fetch, connect, navigate"| Frame["Frame.tsx"]
+    Frame -->|"Fetch message"| Worker["Dedicated worker: worker.ts"]
     Worker --> HTTP["WASM HTTP / inner WebSocket client"]
     HTTP --> TCP["smoltcp IPv4/TCP stack"]
     TCP --> WG["BoringTun WireGuard"]
     WG -->|"Binary WSS frames"| Relay["Backend /api/ws"]
     Relay -->|"Encrypted UDP datagrams"| ESP["Device WireGuard + network stack"]
     ESP --> Webserver["Device HTTP / WebSocket server"]
-    Worker -->|"FetchResponse via frame"| SW
-    SW -->|"Response"| Iframe
+    Worker -->|"FetchResponse"| Frame
+    Frame -->|"MessagePort: response, websocket"| Iframe
 ```
 
 Response traffic follows the reverse network path. The device's inner WebSocket
 is handled by WASM and forwarded through worker/frame messages to the iframe.
-For the initial interface, the service worker first tries the authenticated
+For the initial interface, `Frame.tsx` first tries the authenticated
 `/api/webinterface?charger=UUID` endpoint. It serves a matching firmware HTML
-file, which the service worker decompresses as gzip. Missing files fall back to
+file, which the frame decompresses as gzip. Missing files fall back to
 the tunneled device request. Firmware filenames replace `.` and `+` in the
 reported version with `_` and append `_index.html`.
 
-The service worker also stores the derived account-encryption key with its
+The service worker stores the derived account-encryption key with its
 refresh expiration in IndexedDB, encrypted with a non-extractable Web Crypto
 key, removes expired keys, and coalesces
 successful JWT refresh responses for three minutes.

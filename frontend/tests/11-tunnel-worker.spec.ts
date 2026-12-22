@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { gzipSync } from 'node:zlib';
 import { expect, test, type Page } from '@playwright/test';
 import { startTunnelPeer } from './tunnel-peer';
 import {
@@ -47,38 +46,29 @@ const fastPollingGuard = `
   };
 `;
 
-type RelayControl = { peerPort: number; autoPeer: string; delayReplacementHandshake: boolean; reconnectSocket?: Duplex };
+type RelayControl = {
+  peerPort: number; autoPeer: string; delayReplacementHandshake: boolean; reconnectSocket?: Duplex;
+  // Requests that device frames must not be able to send.
+  probes: string[];
+};
 type ReconnectState = { ready: number; http: string[]; websocket: number; errors: unknown[] };
 type ReconnectWindow = typeof window & { reconnectState: ReconnectState };
 type TunnelRun = { workerFile: string; profile: string; secret: number[]; expectIpv6: boolean; exerciseQueuedFetches: boolean };
 
-function serveCachedWebinterface(res: ServerResponse, charger: string | null) {
-  switch (charger) {
-    case 'disconnected':
-      res.destroy();
-      break;
-    case 'stalled':
-      break;
-    case 'invalid-gzip':
-      res.end('invalid gzip');
-      break;
-    default:
-      res.setHeader('Content-Type', 'text/html');
-      res.end(gzipSync('<p>cached webinterface</p>'));
-  }
-}
-
-async function serveRelayRequest(req: IncomingMessage, res: ServerResponse, workerFile: string, baseKeys: TunnelKeys & { ipv6_supported: boolean }) {
+async function serveRelayRequest(
+  req: IncomingMessage, res: ServerResponse, workerFile: string, baseKeys: TunnelKeys & { ipv6_supported: boolean }, control: RelayControl,
+) {
   const url = new URL(req.url ?? '/', 'http://localhost');
-  if (url.pathname === '/api/charger/get_key') {
+  if (url.pathname.startsWith('/api/probe')) {
+    control.probes.push(url.pathname);
+    res.end();
+  } else if (url.pathname === '/api/charger/get_key') {
     const id = url.searchParams.get('cid');
     assert.ok(id && profiles[id]);
     sendJson(res, { ...baseKeys, ...profiles[id], id });
-  } else if (url.pathname === '/api/webinterface') {
-    serveCachedWebinterface(res, url.searchParams.get('charger'));
-  } else if (url.pathname === '/sw.js') {
-    res.setHeader('Content-Type', 'text/javascript');
-    res.end(await readFile(new URL('sw.js', dist)));
+  } else if (url.pathname === '/device-frame.html') {
+    res.setHeader('Content-Type', 'text/html');
+    res.end(await readFile(new URL('device-frame.html', dist)));
   } else if (isAssetPath(url.pathname)) {
     await serveAsset(res, url.pathname, url.pathname === `/assets/${workerFile}` ? fastPollingGuard : '');
   } else {
@@ -88,7 +78,9 @@ async function serveRelayRequest(req: IncomingMessage, res: ServerResponse, work
 
 /** Forward a relay WebSocket to the encrypted peer profile selected by its key ID. */
 function bridgeToPeer(req: IncomingMessage, socket: Duplex, head: Buffer, control: RelayControl) {
-  const id = new URL(req.url ?? '/', 'http://localhost').searchParams.get('key_id');
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  if (url.pathname.startsWith('/api/probe')) control.probes.push(url.pathname);
+  const id = url.searchParams.get('key_id');
   if (!id || !profiles[id]) { socket.destroy(); return; }
   const target = id.startsWith('legacy') ? 'v4' : id === 'auto' || id === 'token-fallback' ? control.autoPeer : id;
   const upstream = connect(control.peerPort, '::1', () => {
@@ -204,6 +196,47 @@ function analyzeCapture(pcap: number[], expectIpv6: boolean) {
   return { interfaces, packets, tcpPairs, httpRequests, wsRequests, discoverySource, discoveryPeer };
 }
 
+type DeviceFrameState = { fetches: number; loaded: boolean; errors: unknown[] };
+type DeviceFrameWindow = typeof window & { deviceFrames: Record<string, DeviceFrameState> };
+
+// Written into each sandboxed frame like a device web interface. It reports what it could reach.
+const DEVICE_HTML = `<!doctype html><html><body><script>
+(async () => {
+  const out = { charger: new URLSearchParams(location.search).get('charger'), origin: self.origin };
+  try { localStorage.length; out.storage = 'open'; } catch { out.storage = 'blocked'; }
+  try { out.app = top.document.title; } catch { out.app = 'blocked'; }
+  out.sibling = 'blocked';
+  for (let i = 0; i < top.frames.length; i++) {
+    if (top.frames[i] !== window) {
+      try { top.frames[i].document.title; out.sibling = 'open'; } catch {}
+    }
+  }
+  const connection = new Promise((resolve) => window.addEventListener('message', (event) => {
+    if (event.data && event.data.connection_id) resolve(event.data.connection_id);
+  }));
+  window.parent.postMessage('webinterface_loaded');
+  out.connection = await connection;
+  out.fetch = await (await fetch(location.origin + '/status', { headers: { 'X-Connection-Id': out.connection } })).text();
+  const xhr = (method, path, body, username, password) => new Promise((resolve) => {
+    const request = new XMLHttpRequest();
+    request.onloadend = () => resolve(request.status + ' ' + request.responseText);
+    request.open(method, path, true, username, password);
+    request.send(body);
+  });
+  out.xhr = await xhr('GET', '/status');
+  out.digest = await xhr('POST', location.protocol + '//' + location.host + '/digest', 'retry body', 'test', 'password');
+  out.websocket = await new Promise((resolve) => {
+    window.addEventListener('message', (event) => { if (typeof event.data === 'string') resolve(event.data); });
+    window.parent.postMessage('initIFrame', '*');
+  });
+  new Image().src = '/api/probe-image';
+  try { new WebSocket(location.origin.replace('http', 'ws') + '/api/probe-socket'); } catch {}
+  try { navigator.sendBeacon('/api/probe-beacon', 'x'); } catch {}
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  document.body.dataset.result = JSON.stringify(out);
+})();
+</script></body></html>`;
+
 function readReconnectState(page: Page) {
   return page.evaluate(() => (window as ReconnectWindow).reconnectState);
 }
@@ -218,7 +251,7 @@ test.describe('built worker tunnels', () => {
   let secret: number[];
   let port: number;
   let previousDiscoverySource: string | undefined;
-  const control: RelayControl = { peerPort: 0, autoPeer: 'v4', delayReplacementHandshake: false };
+  const control: RelayControl = { peerPort: 0, autoPeer: 'v4', delayReplacementHandshake: false, probes: [] };
 
   test.beforeAll(async () => {
     test.setTimeout(180_000);
@@ -228,7 +261,7 @@ test.describe('built worker tunnels', () => {
     workerFile = await findWorkerFile();
     secret = tunnel.secret;
     const baseKeys = { ipv6_supported: true, ...tunnel.keys };
-    const server = createTestServer((req, res) => serveRelayRequest(req, res, workerFile, baseKeys));
+    const server = createTestServer((req, res) => serveRelayRequest(req, res, workerFile, baseKeys, control));
     server.on('upgrade', (req, socket, head) => bridgeToPeer(req, socket, head, control));
     relay = await startTestServer(server, '::');
     port = relay.port;
@@ -315,37 +348,78 @@ test.describe('built worker tunnels', () => {
     });
   });
 
-  test('iframe uses cached HTML or falls back to the tunnel', async ({ page }) => {
-    const caches = ['disconnected', 'stalled', 'invalid-gzip', 'valid'];
+  test('sandboxed device frames reach only their own tunnel', async ({ page }) => {
+    test.setTimeout(60_000);
+    control.autoPeer = 'v4';
+    control.probes = [];
     await page.goto(`http://127.0.0.1:${port}/`);
-    await page.evaluate(async ({ workerFile, secret, caches }) => {
-      const serviceWorker = navigator.serviceWorker;
-      await serviceWorker.register('/sw.js', { type: 'module' });
-      if (!serviceWorker.controller) {
-        await new Promise<void>(resolve => {
-          serviceWorker.addEventListener('controllerchange', () => resolve(), { once: true });
+    await page.evaluate(({ workerFile, secret, deviceHtml }) => {
+      const state: Record<string, DeviceFrameState> = {};
+      (window as DeviceFrameWindow).deviceFrames = state;
+      // Two profiles so that each frame has its own tunnel to the peer.
+      for (const [name, profile] of [['first', 'v4'], ['second', 'legacy']]) {
+        const status: DeviceFrameState = state[name] = { fetches: 0, loaded: false, errors: [] };
+        const worker = new Worker(`/assets/${workerFile}`, { type: 'module' });
+        const iframe = document.createElement('iframe');
+        iframe.name = name;
+        iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-downloads');
+        document.body.append(iframe);
+        let port: MessagePort | undefined;
+        const pending = new Map<string, number>();
+        window.addEventListener('message', (event) => {
+          if (event.source !== iframe.contentWindow || event.origin !== 'null' || event.data?.type !== 'device_frame_ready') return;
+          const channel = new MessageChannel();
+          port = channel.port1;
+          port.onmessage = ({ data }) => {
+            if (data.type === 'fetch') {
+              status.fetches++;
+              const url = new URL(data.url, location.origin);
+              if (data.username) { url.username = data.username; url.password = data.password ?? ''; }
+              const id = crypto.randomUUID();
+              pending.set(id, data.id);
+              worker.postMessage({ type: 2, id, data: {
+                method: data.method, headers: data.headers, body: data.body, url: data.username ? url.href : data.url,
+              } });
+            } else if (data.type === 'connect') {
+              worker.postMessage('connect');
+            } else if (data.type === 'loaded') {
+              status.loaded = true;
+            }
+          };
+          iframe.contentWindow!.postMessage({ type: 'device_frame_attach' }, '*', [channel.port2]);
+          port.postMessage({ type: 'document', html: deviceHtml });
         });
-      }
-      const worker = new Worker(`/assets/${workerFile}`, { type: 'module' });
-      serviceWorker.addEventListener('message', ({ data }) => {
-        if (data.receiver_id === 'test-frame') worker.postMessage(data);
-      });
-      worker.onmessage = ({ data }) => {
-        if (data === 'started') worker.postMessage({ type: 4, data: {
-          apiBase: '/api', chargerID: 'legacy', port: 80, mtu: 1240, secret: new Uint8Array(secret), debugMode: true,
-        } });
-        if (data === 'ready') {
-          for (const cache of caches) {
-            const iframe = document.createElement('iframe');
-            iframe.name = cache;
-            iframe.src = `/wg-test-frame/status?charger=${cache}`;
-            document.body.append(iframe);
+        worker.onerror = (event) => status.errors.push(event.message);
+        worker.onmessage = ({ data }) => {
+          if (data === 'started') {
+            worker.postMessage({ type: 4, data: {
+              apiBase: '/api', chargerID: profile, port: 80, mtu: 1420, secret: new Uint8Array(secret), debugMode: false,
+            } });
+          } else if (data === 'ready') {
+            iframe.src = `/device-frame.html?charger=${name}`;
+          } else if (data.type === 3) {
+            port?.postMessage({ type: 'response', id: pending.get(data.id), response: data.data });
+          } else if (data.type === 0) {
+            port?.postMessage({ type: 'websocket', data: data.data });
+          } else if (data.type === 5 || data.unresolved) {
+            status.errors.push(data);
           }
-        }
-        if (data.type === 3) serviceWorker.controller?.postMessage(data);
-      };
-    }, { workerFile, secret, caches });
-    await Promise.all(caches.map(cache => page.frameLocator(`iframe[name="${cache}"]`)
-      .getByText(cache === 'valid' ? 'cached webinterface' : 'peer-v4').waitFor({ timeout: 8000 })));
+        };
+      }
+    }, { workerFile, secret, deviceHtml: DEVICE_HTML });
+
+    for (const name of ['first', 'second']) {
+      const body = page.frameLocator(`iframe[name="${name}"]`).locator('body');
+      await expect(body).toHaveAttribute('data-result', /.+/, { timeout: 30_000 });
+      expect(JSON.parse(await body.getAttribute('data-result') ?? '')).toEqual({
+        charger: name, origin: 'null', storage: 'blocked', app: 'blocked', sibling: 'blocked',
+        connection: 'device-frame', fetch: 'peer-v4', xhr: '200 peer-v4', digest: '200 authenticated', websocket: 'peer-ws',
+      });
+    }
+    expect(await page.evaluate(() => (window as DeviceFrameWindow).deviceFrames)).toEqual({
+      first: { fetches: 3, loaded: true, errors: [] },
+      second: { fetches: 3, loaded: true, errors: [] },
+    });
+    expect(control.probes, 'Device frames must not reach the network directly').toEqual([]);
   });
 });

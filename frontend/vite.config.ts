@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from 'vite';
 import preact from '@preact/preset-vite';
 import wasm from "vite-plugin-wasm"
 import { buildSync } from "esbuild";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import versionPlugin from './vite-plugin-version.ts';
 
@@ -42,6 +43,40 @@ const swBuildPlugin: Plugin = {
 	}
 }
 
+// Device web interfaces run in this document inside a sandboxed iframe. They reach the
+// device through deviceFrame.ts, so the network is not needed.
+const DEVICE_FRAME_CSP = [
+	"default-src 'none'",
+	"script-src 'unsafe-inline' 'unsafe-eval'",
+	"style-src 'unsafe-inline'",
+	"img-src data: blob:",
+	"font-src data: blob:",
+	"media-src data: blob:",
+	"connect-src data: blob:",
+	"worker-src blob:",
+	"base-uri 'none'",
+	"form-action 'none'",
+].join("; ");
+
+const deviceFrameBuildPlugin: Plugin = {
+	name: "DeviceFrameBuild",
+	apply: "build",
+	enforce: "post",
+	transformIndexHtml() {
+		const result = buildSync({
+			minify: true,
+			bundle: true,
+			write: false,
+			entryPoints: [join(process.cwd(), "src", "deviceFrame.ts")],
+			format: "iife",
+		});
+		const script = result.outputFiles[0].text.replaceAll("</script", "<\\/script");
+		mkdirSync(join(process.cwd(), "dist"), { recursive: true });
+		writeFileSync(join(process.cwd(), "dist", "device-frame.html"),
+			`<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${DEVICE_FRAME_CSP}"></head><body><script>${script}</script></body></html>`);
+	}
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
 	css: {
@@ -73,6 +108,7 @@ export default defineConfig({
 		preact(),
 		wasm(),
 		swBuildPlugin,
+		deviceFrameBuildPlugin,
 		appleItunesMetaPlugin,
 		versionPlugin,
 	],

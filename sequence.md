@@ -262,7 +262,8 @@ WebSocket releases its key and sends a management `Disconnect` command. If a
 device re-identifies/reconnects, the backend attempts to rediscover saved browser
 connection slots.
 
-The iframe's HTTP requests pass through the service worker, frame and dedicated
+The device web interface runs in a sandboxed iframe with an opaque origin. Its
+HTTP requests pass through a `MessagePort` to the frame and the dedicated
 worker. The initial HTML can come from the server's firmware cache; otherwise it
 comes from the device. See the [request-path diagram](entity_relations.md).
 

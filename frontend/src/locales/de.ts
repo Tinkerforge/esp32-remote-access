@@ -113,6 +113,7 @@ export const de ={
         "not_connected": "Das Gerät ist aktuell nicht erreichbar. Sollte das Problem weiterhin bestehen, überprüfe bitte deine Internetverbindung und die Verbindung des Gerätes zum Internet.",
         "connecting": "Verbindung wird aufgebaut",
         "loading_webinterface": "Webinterface wird geladen",
+        "download_failed": "Die Datei konnte nicht vom Gerät heruntergeladen werden. Bitte versuche es erneut.",
         "invalid_key": "Die auf dem Gerät gespeicherten Schlüssel scheinen fehlerhaft zu sein. Sollte der Fehler weiterhin bestehen, entferne das Gerät und füge es erneut hinzu.",
         "websocket_parse_error": "Fehler beim Verarbeiten der Geräteaktualisierung vom Server.",
         "connection_timeout": "Timeout",

@@ -1,5 +1,6 @@
 use actix_web::{http, HttpRequest};
 
+pub mod device_frame;
 pub mod jwt;
 
 pub fn get_token(req: &HttpRequest, name: &str) -> Option<String> {

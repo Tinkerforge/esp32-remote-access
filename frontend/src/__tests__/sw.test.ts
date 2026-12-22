@@ -115,10 +115,9 @@ describe('service worker', () => {
         vi.stubGlobal('self', {
             addEventListener: (type: string, cb: Handler) => handlers.set(type, cb),
             location: { origin: 'https://host', href: 'https://host/sw.js' },
-            clients: { claim: vi.fn(async () => {}), matchAll: vi.fn(async () => []) },
+            clients: { claim: vi.fn(async () => {}) },
             skipWaiting: vi.fn(),
         });
-        vi.stubGlobal('WindowClient', class {});
         vi.stubGlobal('caches', {
             open: vi.fn(async () => {
                 cacheExists = true;
@@ -549,11 +548,14 @@ describe('service worker', () => {
         await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(4));
     });
 
-    it('loads the cached webinterface with the session of the account', async () => {
-        vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 404 }));
+    it('does not handle requests of device web interfaces', () => {
+        const legacyPath = fetchEvent('https://host/wg-receiver/?charger=device&account=first');
+        const handler = handlers.get('fetch')!;
+        const tagged = { type: 'fetch', request: new Request('https://host/status', { headers: { 'X-Connection-Id': 'receiver' } }), respondWith: vi.fn() };
+        handler(tagged);
 
-        fetchEvent('https://host/wg-receiver/?charger=device&account=first');
-        await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
-        expect(vi.mocked(fetch).mock.calls[0][0]).toBe('/api/accounts/first/webinterface?charger=device');
+        expect(legacyPath.respondWith).not.toHaveBeenCalled();
+        expect(tagged.respondWith).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
     });
 });

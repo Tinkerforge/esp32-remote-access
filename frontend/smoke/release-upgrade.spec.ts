@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import {
-  configureChargerRelay, login, registerAccount, testDomain, testWallboxDomain,
+  configureChargerRelay, deviceFrame, login, registerAccount, testDomain, testWallboxDomain,
   testWallboxUID, waitForTokenChargerRegistration,
 } from '../tests/common';
 
@@ -70,16 +70,18 @@ async function probe(page: Page) {
   // The status page can be cached by the relay. Read the UID over the live
   // tunnel so seeing the page alone cannot make the smoke test pass.
   const src = await iframe.getAttribute('src');
-  const tunnel = new URL(src ?? '', testDomain).pathname.split('/')[1];
-  expect(tunnel).toMatch(/^wg-/);
-  await expect.poll(() => page.evaluate(async (prefix) => {
-    try {
-      const response = await fetch(`/${prefix}/info/name`, { signal: AbortSignal.timeout(5000) });
+  const path = new URL(src ?? '', testDomain).pathname;
+  const legacy = path.startsWith('/wg-');
+  if (!legacy) expect(path).toBe('/device-frame.html');
+  const prefix = legacy ? `/${path.split('/')[1]}` : '';
+  await expect.poll(async () => {
+    const target = legacy ? page : deviceFrame(page);
+    if (!target) return null;
+    return target.evaluate(async (prefix) => {
+      const response = await fetch(`${prefix}/info/name`, { signal: AbortSignal.timeout(5000) });
       return response.ok ? (await response.json()).uid : null;
-    } catch {
-      return null;
-    }
-  }, tunnel), { timeout: 15_000 }).toBe(testWallboxUID);
+    }, prefix).catch(() => null);
+  }, { timeout: 15_000 }).toBe(testWallboxUID);
 }
 
 test('hardware smoke: account', async ({ page }) => {
