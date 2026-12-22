@@ -188,14 +188,23 @@ sequenceDiagram
     User->>Device: Configure remote access with copied token
     Note over Device: Prepare management keys and five remote slots<br/>Seal browser private keys and PSKs to user public key
     Device->>Backend: PUT /api/add_with_token<br/>token, user_id, charger, keys, name, note
-    Note over Backend: Validate token and mark last_used_at<br/>Create/update device and store remote keys<br/>Hash a newly generated device password<br/>Generate server management key pair
+    Note over Backend: Validate token and mark last_used_at<br/>Create device and store remote keys<br/>Hash a newly generated device password<br/>Generate server management key pair
     Backend-->>Device: management_pub, charger_uuid,<br/>charger_password, user_id
 ```
 
-Existing user/hardware-UID associations reuse their device UUID. Re-registration
-replaces management credentials and deletes the device's stored remote keys
-before inserting the newly supplied set. A copied token is distinct from the
-raw Base64 credential sent to the API.
+If the user already has a device with this hardware UID, the result depends on
+how it is registered:
+
+- With an access JWT and no other users on the device, the device keeps its
+  UUID. The management credentials and stored remote keys are replaced.
+- With an authorization token, or if the device has other users, the backend
+  creates a new device UUID and removes only this user's access, keys and
+  grouping memberships from the old record. Credentials, keys and access of
+  other users stay unchanged. The user's open device lists receive
+  `device_removed` for the old UUID. An old record without users is deleted by
+  the periodic cleanup.
+
+A copied token is distinct from the raw Base64 credential sent to the API.
 
 The older password-based setup uses `/auth/get_login_salt`, `/auth/login` and
 `/user/get_secret` before submitting to `/charger/add`. The server supports it,

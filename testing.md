@@ -94,7 +94,7 @@ notify every active tab for the affected account after a successful change.
 
 | Mutation path | Notification |
 | --- | --- |
-| `/charger/add`, `/add_with_token` (including re-registration) | `state_change` |
+| `/charger/add`, `/add_with_token` (including re-registration) | `state_change`, and `device_removed` for the requesting account if a new record replaces its access |
 | `/allow_user`, legacy `/charger/allow_user` (including re-sharing) | `state_change` with account-specific name, note and validity |
 | `/charger/update_note` | `state_change` with account-specific note |
 | `/management` (name, firmware, port, access reconciliation) | `state_change` for remaining users; `device_removed` for revoked users |

@@ -94,7 +94,7 @@ backend handles them as opaque strings.
 
 | Method | Path | Authentication | Purpose |
 | --- | --- | --- | --- |
-| PUT | `/charger/add` | Access JWT | Register/update a device with five remote-key records |
+| PUT | `/charger/add` | Access JWT | Register a device with five remote-key records. Updates the existing record only if the caller is its sole user |
 | DELETE | `/charger/remove` | Access JWT | Remove current user's association using `{charger: UUID}`; delete device when last user leaves |
 | GET (WebSocket) | `/charger/get_devices` | Access JWT | Initial device list and live state changes |
 | POST | `/charger/info` | Access JWT | `{charger: UUID}` → port, connection status, firmware, MTU and name |
@@ -102,7 +102,7 @@ backend handles them as opaque strings.
 | GET | `/charger/get_key?cid=...` | Access JWT | Select a remote key record; 404 when no key is available |
 | GET (WebSocket) | `/ws?key_id=...` | Access JWT + key ownership | Relay encrypted WireGuard datagrams |
 | GET | `/webinterface?charger=...` | Access JWT + device access | Serve firmware-version-specific HTML file |
-| PUT | `/add_with_token` | Authorization token + user UUID | Register/update without login cookies |
+| PUT | `/add_with_token` | Authorization token + user UUID | Register without login cookies. Always creates a new record and removes the user's access to an existing one with the same UID |
 | PUT | `/allow_user` | Device credentials + target user's `LoginKey` or `AuthToken` | Store target user's access and five remote keys |
 | PUT | `/charger/allow_user` | Access JWT plus the same body credentials | Legacy alias of `/allow_user` |
 | PUT | `/management` | Device credentials | Identify/reconcile device and report metadata |

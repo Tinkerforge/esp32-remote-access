@@ -34,11 +34,15 @@ use validator::{Validate, ValidationError};
 use crate::{
     error::Error,
     routes::auth::register::hash_key,
-    utils::{consume_auth_token, get_connection, lock_charger, lock_user, notify_state_change},
+    udp_server::management::prompt_charger_to_remove_user,
+    utils::{
+        consume_auth_token, get_connection, lock_charger, lock_user, notify_state_change,
+        revoke_access,
+    },
     AppState, BridgeState,
 };
 
-use super::{get_charger_uuid, has_access};
+use super::{get_charger_uuid, has_access, remove::is_last_user};
 
 // z-base-32 alphabet from ZRTP (RFC 6189). Case-insensitive: z-base-32 has no
 // characters that are unique to either case, so we always lowercase before
@@ -240,8 +244,10 @@ pub async fn add(
     Ok(HttpResponse::Ok().json(resp))
 }
 
-/// Add a charger for `user_id` or re-register it if the user already has it.
-/// With `auth_token`, the token is consumed in the same transaction.
+/// Add a charger for `user_id`. If the user already has it and is its only
+/// user, the existing record is updated. With `auth_token` or other users on
+/// the charger, a new record replaces only the access of `user_id`.
+/// The token is consumed in the same transaction.
 pub async fn register_charger(
     state: web::Data<AppState>,
     bridge_state: web::Data<BridgeState<'_>>,
@@ -258,22 +264,30 @@ pub async fn register_charger(
     let (management_private, management_pub) = generate_management_keys()?;
 
     let mut conn = get_connection(&state).await?;
-    let device_id = conn
+    let (device_id, replaced) = conn
         .transaction::<_, Error, _>(async |conn| {
             lock_user(conn, user_id).await?;
             if let Some(token) = auth_token {
                 consume_auth_token(conn, token, user_id).await?;
             }
 
-            // Updating a charger here is safe since we already had this combination of user and charger
-            // and the user_id is not fakable except someone stole our signing key for jwt.
-            let existing = match get_charger_uuid(conn, device_uid, user_id).await? {
+            let previous = match get_charger_uuid(conn, device_uid, user_id).await? {
                 Some(cid) => match lock_charger(conn, cid).await {
                     Ok(_) if has_access(conn, user_id, cid).await? => Some(cid),
                     Ok(_) | Err(Error::ChargerDoesNotExist) => None,
                     Err(err) => return Err(err),
                 },
                 None => None,
+            };
+
+            // Neither shared access nor a token proves control over the
+            // charger, so they must not replace its credentials.
+            let (existing, replaced) = match previous {
+                Some(cid) if auth_token.is_some() || !is_last_user(conn, cid).await? => {
+                    revoke_access(conn, cid, &[user_id]).await?;
+                    (None, Some(cid))
+                }
+                previous => (previous, None),
             };
 
             let device_id = existing.unwrap_or_else(uuid::Uuid::new_v4);
@@ -302,10 +316,14 @@ pub async fn register_charger(
                 add_charger(conn, &charger, &device_schema, user_id).await?;
             }
             add_wg_keys(conn, device_id, user_id, &device_schema.keys).await?;
-            Ok(device_id)
+            Ok((device_id, replaced))
         })
         .await?;
     drop(conn);
+
+    if let Some(replaced) = replaced {
+        announce_replaced_access(&state, &bridge_state, replaced, user_id).await;
+    }
 
     let resp = AddChargerResponseSchema {
         management_pub,
@@ -317,6 +335,37 @@ pub async fn register_charger(
     notify_state_change(device_id, state, bridge_state).await;
 
     Ok(resp)
+}
+
+/// Tell the old charger and the user's clients that a new record replaced the
+/// user's access. The registration is already committed, so errors are ignored.
+async fn announce_replaced_access(
+    state: &web::Data<AppState>,
+    bridge_state: &web::Data<BridgeState<'_>>,
+    charger_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) {
+    let ordering = bridge_state
+        .state_update_clients
+        .lock_charger_updates(charger_id)
+        .await;
+
+    // The charger could have granted access again before the lock was taken.
+    let regranted = match get_connection(state).await {
+        Ok(mut conn) => has_access(&mut conn, user_id, charger_id)
+            .await
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if regranted {
+        return;
+    }
+
+    prompt_charger_to_remove_user(bridge_state, charger_id, user_id).await;
+    bridge_state
+        .state_update_clients
+        .send_device_removed_locked(&ordering, charger_id, [user_id])
+        .await;
 }
 
 pub async fn password_matches(
@@ -475,6 +524,7 @@ pub(crate) mod tests {
         routes::{
             charger::{
                 allow_user::UserAuth,
+                get_devices::StateUpdateMessage,
                 remove::tests::{remove_allowed_test_users, remove_test_device, remove_test_keys},
                 tests::TestCharger,
             },
@@ -507,6 +557,53 @@ pub(crate) mod tests {
         }
 
         unsafe { std::mem::transmute::<_, [Keys; 5]>(keys) }
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub struct StoredAccess {
+        pub password: String,
+        pub users: Vec<uuid::Uuid>,
+        pub keys: Vec<(uuid::Uuid, uuid::Uuid)>,
+    }
+
+    impl StoredAccess {
+        /// Load the password hash, users and (user, key) ids of a device.
+        pub async fn load(cid: &str) -> Self {
+            use db_connector::schema::allowed_users::dsl as allowed_users;
+            use db_connector::schema::chargers::dsl as chargers;
+            use db_connector::schema::wg_keys::dsl as wg_keys;
+
+            let cid = uuid::Uuid::from_str(cid).unwrap();
+            let mut conn = test_connection_pool().get().await.unwrap();
+            Self {
+                password: chargers::chargers
+                    .find(cid)
+                    .select(chargers::password)
+                    .get_result(&mut conn)
+                    .await
+                    .unwrap(),
+                users: allowed_users::allowed_users
+                    .filter(allowed_users::charger_id.eq(cid))
+                    .select(allowed_users::user_id)
+                    .order(allowed_users::user_id)
+                    .load(&mut conn)
+                    .await
+                    .unwrap(),
+                keys: wg_keys::wg_keys
+                    .filter(wg_keys::charger_id.eq(cid))
+                    .select((wg_keys::user_id, wg_keys::id))
+                    .order(wg_keys::id)
+                    .load(&mut conn)
+                    .await
+                    .unwrap(),
+            }
+        }
+
+        pub fn without_user(mut self, uid: uuid::Uuid) -> Self {
+            self.users.retain(|user| *user != uid);
+            self.keys.retain(|(user, _)| *user != uid);
+            self
+        }
     }
 
     pub async fn add_test_device(uid: i32, token: &str) -> TestCharger {
@@ -767,6 +864,7 @@ pub(crate) mod tests {
         let body: AddChargerResponseSchema = test::read_body_json(resp).await;
         let user_uuid = get_test_uuid(&mail).await.unwrap().to_string();
         assert_eq!(body.user_id, user_uuid);
+        assert_eq!(body.charger_uuid, device.uuid);
 
         let uuid = uuid::Uuid::from_str(&body.charger_uuid).unwrap();
         let pool = test_connection_pool();
@@ -789,7 +887,7 @@ pub(crate) mod tests {
     }
 
     #[actix_web::test]
-    async fn test_update_unowned_charger() {
+    async fn co_user_registration_keeps_access_of_other_users() {
         let (mut user, _) = TestUser::random().await;
         let token = user.login().await.to_owned();
         let mail = user.get_mail().to_owned(); // get mail for UUID check
@@ -805,8 +903,17 @@ pub(crate) mod tests {
             )
             .await;
 
+        let user_id = get_test_uuid(&mail).await.unwrap();
+        let owner_id = get_test_uuid(&user2.mail).await.unwrap();
+        let before = StoredAccess::load(&device.uuid).await;
+        assert_eq!(before.users.len(), 2);
+
+        let bridge_state = crate::tests::create_test_bridge_state(None);
+        let (_, mut user_tab) = bridge_state.state_update_clients.subscribe(user_id).await;
+        let (_, mut owner_tab) = bridge_state.state_update_clients.subscribe(owner_id).await;
         let app = App::new()
             .configure(configure)
+            .app_data(bridge_state)
             .wrap(JwtMiddleware)
             .service(add);
         let app = init_service(app).await;
@@ -841,8 +948,26 @@ pub(crate) mod tests {
         assert_eq!(resp.status(), 200);
 
         let body: AddChargerResponseSchema = test::read_body_json(resp).await;
-        let user_uuid = get_test_uuid(&mail).await.unwrap().to_string();
-        assert_eq!(body.user_id, user_uuid);
+        assert_eq!(body.user_id, user_id.to_string());
+
+        let old = StoredAccess::load(&device.uuid).await;
+        let new = StoredAccess::load(&body.charger_uuid).await;
+        remove_test_device(&body.charger_uuid).await;
+
+        assert_ne!(body.charger_uuid, device.uuid);
+        assert_eq!(old, before.without_user(user_id));
+        assert_eq!(old.users, [owner_id]);
+        assert_eq!(old.keys.len(), 5);
+        assert_eq!(new.users, [user_id]);
+        assert_eq!(new.keys.len(), 5);
+
+        assert!(
+            matches!(user_tab.try_recv().unwrap(), StateUpdateMessage::DeviceRemoved { charger_id } if charger_id == device.uuid)
+        );
+        assert!(
+            matches!(user_tab.try_recv().unwrap(), StateUpdateMessage::StateChange { charger } if charger.id == body.charger_uuid)
+        );
+        assert!(owner_tab.try_recv().is_err());
     }
 
     #[actix_web::test]

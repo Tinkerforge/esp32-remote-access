@@ -99,7 +99,12 @@ mod tests {
     use crate::{
         routes::{
             charger::{
-                add::{encode_charger_uid, tests::generate_random_keys, AddChargerResponseSchema},
+                add::{
+                    encode_charger_uid,
+                    tests::{generate_random_keys, StoredAccess},
+                    AddChargerResponseSchema,
+                },
+                allow_user::UserAuth,
                 remove::tests::{remove_allowed_test_users, remove_test_device, remove_test_keys},
             },
             user::tests::{get_test_uuid, TestUser},
@@ -319,5 +324,74 @@ mod tests {
         let _ = remove_test_keys(&mail).await;
         remove_allowed_test_users(&cid).await;
         remove_test_device(&cid).await;
+    }
+
+    async fn register_known_device_with_token(shared: bool) {
+        let (mut user, mail) = TestUser::random().await;
+        user.login().await;
+        let user_id = get_test_uuid(&mail).await.unwrap();
+        let auth_token = user.create_authorization_token(false).await;
+
+        let (mut owner, _) = TestUser::random().await;
+        owner.login().await;
+        let device = if shared {
+            let device = owner.add_random_charger().await;
+            owner
+                .allow_user(
+                    &mail,
+                    UserAuth::AuthToken(auth_token.token.clone()),
+                    &device,
+                )
+                .await;
+            device
+        } else {
+            user.add_random_charger().await
+        };
+        let before = StoredAccess::load(&device.uuid).await;
+        assert!(before.users.contains(&user_id));
+
+        let app = App::new().configure(configure).service(add_with_token);
+        let app = test::init_service(app).await;
+        let keys = generate_random_keys();
+        let req = test::TestRequest::put()
+            .uri("/add_with_token")
+            .set_json(AddChargerWithTokenSchema {
+                user_id: user_id.to_string(),
+                token: auth_token.token,
+                charger: ChargerSchema {
+                    uid: encode_charger_uid(device.uid),
+                    charger_pub: keys[0].charger_public.clone(),
+                    wg_charger_ip: "0.0.0.0/0".parse().unwrap(),
+                    wg_server_ip: "0.0.0.0/0".parse().unwrap(),
+                    psk: String::new(),
+                },
+                keys,
+                name: String::new(),
+                note: String::new(),
+            })
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), 200);
+        let body: AddChargerResponseSchema = test::read_body_json(resp).await;
+
+        let old = StoredAccess::load(&device.uuid).await;
+        let new = StoredAccess::load(&body.charger_uuid).await;
+        remove_test_device(&body.charger_uuid).await;
+
+        assert_ne!(body.charger_uuid, device.uuid);
+        assert_eq!(old, before.without_user(user_id));
+        assert_eq!(old.keys.len(), if shared { 5 } else { 0 });
+        assert_eq!(new.users, [user_id]);
+        assert_eq!(new.keys.len(), 5);
+    }
+
+    #[actix_web::test]
+    async fn token_registration_keeps_access_of_other_users() {
+        register_known_device_with_token(true).await;
+    }
+
+    #[actix_web::test]
+    async fn token_registration_does_not_replace_credentials_of_sole_user() {
+        register_known_device_with_token(false).await;
     }
 }
