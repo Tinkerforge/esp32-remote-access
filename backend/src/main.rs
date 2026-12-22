@@ -44,7 +44,10 @@ use db_connector::{get_connection_pool, run_migrations};
 use futures_util::lock::Mutex;
 use lettre::{transport::smtp::authentication::Credentials, SmtpTransport};
 use lru::LruCache;
-use rate_limit::{ChargerRateLimiter, LoginRateLimiter, ShrinkableRateLimiter};
+use rate_limit::{
+    AccountMailLimiter, ChargerRateLimiter, LoginRateLimiter, RegisterRateLimiter,
+    ShrinkableRateLimiter,
+};
 use rustls::ServerConfig;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -178,6 +181,7 @@ async fn main() -> std::io::Result<()> {
         brand,
         keys_in_use: Mutex::new(HashSet::new()),
         hasher: backend::hasher::HasherManager::default(),
+        mail_queue: backend::utils::MailQueue::default(),
     });
 
     monitoring::start_monitoring(state.clone());
@@ -212,11 +216,15 @@ async fn main() -> std::io::Result<()> {
     let login_ratelimiter = web::Data::new(LoginRateLimiter::new());
     let http_device_ratelimiter = web::Data::new(ChargerRateLimiter::new());
     let general_ratelimiter = web::Data::new(IPRateLimiter::new());
+    let register_ratelimiter = web::Data::new(RegisterRateLimiter::new());
+    let account_mail_limiter = web::Data::new(AccountMailLimiter::new());
 
     let shrinkable_rate_limiters: Vec<Arc<dyn ShrinkableRateLimiter>> = vec![
         Arc::clone(&*login_ratelimiter) as Arc<dyn ShrinkableRateLimiter>,
         Arc::clone(&*http_device_ratelimiter) as Arc<dyn ShrinkableRateLimiter>,
         Arc::clone(&*general_ratelimiter) as Arc<dyn ShrinkableRateLimiter>,
+        Arc::clone(&*register_ratelimiter) as Arc<dyn ShrinkableRateLimiter>,
+        Arc::clone(&*account_mail_limiter) as Arc<dyn ShrinkableRateLimiter>,
         Arc::clone(&bridge_state.device_ratelimiter) as Arc<dyn ShrinkableRateLimiter>,
     ];
 
@@ -242,6 +250,8 @@ async fn main() -> std::io::Result<()> {
             .app_data(login_ratelimiter.clone())
             .app_data(http_device_ratelimiter.clone())
             .app_data(general_ratelimiter.clone())
+            .app_data(register_ratelimiter.clone())
+            .app_data(account_mail_limiter.clone())
             .app_data(bridge_state.clone())
             .service(
                 web::scope(API_PREFIX)

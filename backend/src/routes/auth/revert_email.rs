@@ -271,6 +271,7 @@ mod tests {
         let app = test::init_service(app).await;
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .set_json(RegisterSchema {
                 name: "Test".to_string(),
                 email: mail.to_string(),

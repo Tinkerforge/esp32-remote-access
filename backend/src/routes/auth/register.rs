@@ -17,7 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use actix_web::{post, web, HttpResponse, Responder};
+use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
 use actix_web_validator::Json;
 use argon2::password_hash::phc::Salt;
 use askama::Template;
@@ -32,8 +32,10 @@ use validator::Validate;
 use crate::{
     branding,
     error::Error,
+    models::lang::Lang,
+    rate_limit::{AccountMail, AccountMailLimiter, RegisterRateLimiter},
     routes::auth::VERIFICATION_EXPIRATION_DAYS,
-    utils::{self, email_in_use, get_connection, lock_email},
+    utils::{check_new_email, check_new_name, email_in_use, get_connection, lock_email, MailSlot},
     AppState,
 };
 
@@ -84,55 +86,42 @@ pub async fn hash_key(
     Ok(hashed_password)
 }
 
-// This is shown as unused in vscode since vscode assumes you have tests enabled.
-#[allow(unused)]
-fn send_verification_mail(
-    name: String,
-    id: Verification,
+pub fn send_verification_mail(
+    slot: MailSlot,
+    name: &str,
+    id: uuid::Uuid,
     email: String,
-    state: web::Data<AppState>,
-    lang: String,
-) -> Result<(), actix_web::Error> {
-    let link = format!("{}/api/auth/verify?id={}", state.frontend_url, id.id);
+    state: &web::Data<AppState>,
+    lang: Lang,
+) {
+    let link = format!("{}/api/auth/verify?id={id}", state.frontend_url);
+    let brand = state.brand;
 
-    let (body, subject) = match lang.as_str() {
-        "de" | "de-DE" => {
-            let template = VerifyEmailDETemplate {
-                name: &name,
+    let (body, subject) = match String::from(lang).as_str() {
+        "de" | "de-DE" => (
+            VerifyEmailDETemplate {
+                name,
                 link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Email verifizieren"),
-                Err(e) => {
-                    log::error!(
-                        "Failed to render German verification email template for user '{name}': {e}"
-                    );
-                    return Err(Error::InternalError.into());
-                }
+                brand,
             }
-        }
-        _ => {
-            let template = VerifyEmailENTemplate {
-                name: &name,
+            .render(),
+            "Email verifizieren",
+        ),
+        _ => (
+            VerifyEmailENTemplate {
+                name,
                 link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Verify email"),
-                Err(e) => {
-                    log::error!(
-                        "Failed to render English verification email template for user '{name}': {e}"
-                    );
-                    return Err(Error::InternalError.into());
-                }
+                brand,
             }
-        }
+            .render(),
+            "Verify email",
+        ),
     };
 
-    utils::send_email(&email, subject, body, &state);
-
-    Ok(())
+    match body {
+        Ok(body) => slot.send(email, subject, body, state.clone()),
+        Err(e) => log::error!("Failed to render verification email template: {e}"),
+    }
 }
 
 /// Register a new user
@@ -140,15 +129,25 @@ fn send_verification_mail(
     context_path = "/auth",
     responses(
         (status = 201, description = "Registration was successful"),
-        (status = 409, description = "A user with this email already exists")
+        (status = 400, description = "The request contains invalid data"),
+        (status = 409, description = "A user with this email already exists"),
+        (status = 429, description = "Too many registrations or too many emails to this address"),
+        (status = 503, description = "The mail queue is full")
     )
 )]
 #[post("/register")]
 pub async fn register(
     state: web::Data<AppState>,
     data: Json<RegisterSchema>,
-    #[cfg(not(test))] lang: crate::models::lang::Lang,
+    rate_limiter: web::Data<RegisterRateLimiter>,
+    mail_limiter: web::Data<AccountMailLimiter>,
+    req: HttpRequest,
+    lang: Lang,
 ) -> Result<impl Responder, actix_web::Error> {
+    check_new_name(&data.name)?;
+    check_new_email(&data.email)?;
+    rate_limiter.check(&req)?;
+
     let user_mail = data.email.to_lowercase();
     let mail_cpy = user_mail.clone();
 
@@ -205,17 +204,7 @@ pub async fn register(
         expiration: exp,
     };
 
-    #[cfg(not(test))]
-    let verification_email = data.email.clone();
-    #[cfg(not(test))]
-    let verification_name = user_insert.name.clone();
-    #[cfg(not(test))]
-    let verification_state = state.clone();
-    #[cfg(not(test))]
-    let verification_lang: String = lang.into();
-
-    let verify_for_db = verify.clone();
-    {
+    let mail_slot = {
         let mut conn = get_connection(&state).await?;
         use db_connector::schema::users::dsl::*;
         use db_connector::schema::verification::dsl::*;
@@ -225,56 +214,42 @@ pub async fn register(
             if email_in_use(conn, &user_insert.email, None).await? {
                 return Err(Error::UserAlreadyExists);
             }
+            let mail_slot = state.mail_queue.reserve()?;
+            if !mail_limiter.allow(AccountMail::Verification, &user_insert.email) {
+                return Err(Error::TooManyMails);
+            }
             diesel::insert_into(users)
                 .values(&user_insert)
                 .execute(conn)
                 .await?;
             diesel::insert_into(verification)
-                .values(&verify_for_db)
+                .values(&verify)
                 .execute(conn)
                 .await?;
-            Ok(())
+            Ok(mail_slot)
         })
-        .await?;
-    }
+        .await?
+    };
 
-    #[cfg(not(test))]
-    drop(tokio::task::spawn_blocking(move || {
-        log::info!(
-            "Sending verification email to '{}' for user '{}'",
-            verification_email,
-            verification_name
-        );
-        match send_verification_mail(
-            verification_name.clone(),
-            verify,
-            verification_email.clone(),
-            verification_state,
-            verification_lang,
-        ) {
-            Ok(()) => {
-                log::info!(
-                    "Verification email sent successfully to '{}'",
-                    verification_email
-                );
-            }
-            Err(e) => {
-                log::error!(
-                    "Failed to send verification email to '{}' for user '{}': {:?}",
-                    verification_email,
-                    verification_name,
-                    e
-                );
-            }
-        }
-    }));
+    send_verification_mail(
+        mail_slot,
+        &data.name,
+        verify.id,
+        data.email.clone(),
+        &state,
+        lang,
+    );
 
     Ok(HttpResponse::Created())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use crate::{defer_async, tests::configure, utils::generate_random_bytes};
+    use crate::{
+        defer_async,
+        tests::configure,
+        utils::{self, generate_random_bytes},
+    };
     use actix_web::{http::header::ContentType, test, App};
     use db_connector::test_connection_pool;
     use rand::RngExt;
@@ -299,6 +274,7 @@ pub(crate) mod tests {
         };
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user)
             .to_request();
@@ -397,6 +373,7 @@ pub(crate) mod tests {
             };
             let req = test::TestRequest::post()
                 .uri("/register")
+                .insert_header(("X-Forwarded-For", "123.123.123.2"))
                 .insert_header(ContentType::json())
                 .set_json(schema)
                 .to_request();
@@ -420,6 +397,100 @@ pub(crate) mod tests {
         assert_eq!(accounts, 1);
     }
 
+    fn register_request(name: &str, mail: &str) -> test::TestRequest {
+        test::TestRequest::post()
+            .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
+            .insert_header(("X-Lang", "de"))
+            .set_json(RegisterSchema {
+                name: name.to_string(),
+                email: mail.to_string(),
+                login_key: generate_random_bytes(),
+                login_salt: generate_random_bytes(),
+                secret: generate_random_bytes(),
+                secret_nonce: generate_random_bytes(),
+                secret_salt: generate_random_bytes(),
+            })
+    }
+
+    macro_rules! try_register {
+        ($app:expr, $name:expr, $mail:expr) => {
+            test::call_service($app, register_request($name, $mail).to_request())
+                .await
+                .status()
+        };
+    }
+
+    #[actix_web::test]
+    async fn verification_mail_uses_the_requested_language() {
+        let mail = format!("{}@test.invalid", uuid::Uuid::new_v4());
+        let cleanup_mail = mail.clone();
+        defer_async!(async move { delete_user(&cleanup_mail).await });
+        let app = test::init_service(App::new().configure(configure).service(register)).await;
+
+        assert_eq!(try_register!(&app, "Test User", &mail), 201);
+        let mails = utils::sent_mails(&mail);
+        assert_eq!(mails.len(), 1);
+        assert!(mails[0].contains("Hallo Test User,"));
+        assert!(mails[0].contains("/api/auth/verify?id="));
+    }
+
+    #[actix_web::test]
+    async fn unusable_names_and_addresses_are_rejected() {
+        let app = test::init_service(App::new().configure(configure).service(register)).await;
+        let id = uuid::Uuid::new_v4();
+        let mail = format!("{id}@test.invalid");
+        let cleanup_mail = mail.clone();
+        defer_async!(async move { delete_user(&cleanup_mail).await });
+
+        assert_eq!(try_register!(&app, &"ü".repeat(65), &mail), 400);
+        assert_eq!(try_register!(&app, "Te\nst", &mail), 400);
+        for unusable in [
+            format!("a..{id}@test.invalid"),
+            format!(".{id}@test.invalid"),
+            format!("{id}.@test.invalid"),
+        ] {
+            assert_eq!(try_register!(&app, "Test", &unusable), 400);
+            assert!(!user_exists(&unusable).await);
+        }
+        assert_eq!(try_register!(&app, &"ü".repeat(64), &mail), 201);
+    }
+
+    #[actix_web::test]
+    async fn registrations_are_rate_limited() {
+        let app = test::init_service(App::new().configure(configure).service(register)).await;
+        let mail = format!("{}@test.invalid", uuid::Uuid::new_v4());
+        let cleanup_mail = mail.clone();
+        defer_async!(async move { delete_user(&cleanup_mail).await });
+
+        assert_eq!(try_register!(&app, "Test", &mail), 201);
+        for _ in 0..9 {
+            assert_eq!(try_register!(&app, "Test", &mail), 409);
+        }
+        assert_eq!(try_register!(&app, "Test", &mail), 429);
+    }
+
+    #[actix_web::test]
+    async fn full_mail_queue_prevents_registration() {
+        let state = crate::tests::create_test_state(None);
+        let slots = utils::fill_mail_queue(&state);
+        let app = test::init_service(
+            App::new()
+                .configure(configure)
+                .app_data(state)
+                .service(register),
+        )
+        .await;
+        let mail = format!("{}@test.invalid", uuid::Uuid::new_v4());
+        let cleanup_mail = mail.clone();
+        defer_async!(async move { delete_user(&cleanup_mail).await });
+
+        assert_eq!(try_register!(&app, "Test", &mail), 503);
+        assert!(!user_exists(&mail).await);
+        drop(slots);
+        assert_eq!(try_register!(&app, "Test", &mail), 201);
+    }
+
     #[actix_web::test]
     async fn test_no_data() {
         // Test without data
@@ -427,6 +498,7 @@ pub(crate) mod tests {
         let app = test::init_service(app).await;
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .to_request();
         let resp = test::call_service(&app, req).await;
@@ -451,6 +523,7 @@ pub(crate) mod tests {
         };
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user)
             .to_request();
@@ -478,6 +551,7 @@ pub(crate) mod tests {
         };
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user)
             .to_request();
@@ -504,6 +578,7 @@ pub(crate) mod tests {
         };
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user)
             .to_request();
@@ -535,6 +610,7 @@ pub(crate) mod tests {
         };
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user.clone())
             .to_request();
@@ -544,6 +620,7 @@ pub(crate) mod tests {
 
         let req = test::TestRequest::post()
             .uri("/register")
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
             .insert_header(ContentType::json())
             .set_json(user)
             .to_request();

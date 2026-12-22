@@ -72,6 +72,14 @@ pub enum Error {
     PasswordRequired,
     #[display("Link is invalid, expired or already used")]
     InvalidEmailRevert,
+    #[display("The name can have up to 64 characters and no control characters")]
+    InvalidName,
+    #[display("The email address is not supported")]
+    InvalidEmail,
+    #[display("Too many emails were sent to this address. Please try again later")]
+    TooManyMails,
+    #[display("The server can not send emails right now. Please try again later")]
+    MailQueueFull,
 }
 
 impl error::ResponseError for Error {
@@ -106,6 +114,10 @@ impl error::ResponseError for Error {
             Self::EmailChangePending => StatusCode::CONFLICT,
             Self::PasswordRequired => StatusCode::BAD_REQUEST,
             Self::InvalidEmailRevert => StatusCode::BAD_REQUEST,
+            Self::InvalidName => StatusCode::BAD_REQUEST,
+            Self::InvalidEmail => StatusCode::BAD_REQUEST,
+            Self::TooManyMails => StatusCode::TOO_MANY_REQUESTS,
+            Self::MailQueueFull => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }

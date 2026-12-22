@@ -1428,8 +1428,29 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description The request contains invalid data */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description A user with this email already exists */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many registrations or too many emails to this address */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The mail queue is full */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1450,7 +1471,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Verification email resent (or already verified but hidden). */
+            /** @description Verification email resent. Also returned if the account is already verified or recently got several emails. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -1466,6 +1487,13 @@ export interface operations {
             };
             /** @description Rate limit exceeded */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The mail queue is full */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1547,7 +1575,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Request was successful */
+            /** @description Request was accepted. Also returned if no email is sent. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2406,7 +2434,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The email address changed, but the login key is missing. */
+            /** @description The name or email address is invalid, or the email address changed, but the login key is missing. */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2422,6 +2450,20 @@ export interface operations {
             };
             /** @description The email address is in use or another email change is pending. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too many emails were sent to the new address. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The mail queue is full. */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

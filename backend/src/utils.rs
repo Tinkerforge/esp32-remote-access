@@ -17,7 +17,7 @@
  * Boston, MA 02111-1307, USA.
  */
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc};
 
 use actix_web::web;
 use db_connector::models::chargers::Charger;
@@ -30,10 +30,11 @@ use diesel_async::pooled_connection::deadpool::Object as PoolObject;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 #[cfg(not(test))]
 use lettre::message::header::ContentType;
-use lettre::message::IntoBody;
+use lettre::{message::IntoBody, Address};
 #[cfg(not(test))]
 use lettre::{Message, Transport};
 use rand::RngExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{error::Error, routes::charger::add::password_matches, AppState, BridgeState};
 
@@ -342,24 +343,129 @@ pub async fn delete_charger_records(
     Ok(removed_users)
 }
 
+/// Check a name that a user wants to set. Stored names can be older than this
+/// check, so do not use it for names that stay the same.
+pub fn check_new_name(name: &str) -> Result<(), Error> {
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(Error::InvalidName);
+    }
+    Ok(())
+}
+
+/// `validator` accepts some addresses that `lettre` can not send mails to.
+pub fn check_new_email(email: &str) -> Result<(), Error> {
+    email
+        .parse::<Address>()
+        .map(|_| ())
+        .map_err(|_| Error::InvalidEmail)
+}
+
+/// Bounded queue for account mails. Charge logs have their own slots, so large
+/// attachments do not delay account mails.
+pub struct MailQueue {
+    waiting: Arc<Semaphore>,
+    workers: Arc<Semaphore>,
+}
+
+impl Default for MailQueue {
+    fn default() -> Self {
+        Self {
+            waiting: Arc::new(Semaphore::new(200)),
+            workers: Arc::new(Semaphore::new(4)),
+        }
+    }
+}
+
+impl MailQueue {
+    /// Reserve a place before changing the database, so that no account waits
+    /// for a mail that is never sent.
+    pub fn reserve(&self) -> Result<MailSlot, Error> {
+        let waiting = Arc::clone(&self.waiting).try_acquire_owned().map_err(|_| {
+            log::error!("Mail queue is full");
+            Error::MailQueueFull
+        })?;
+        Ok(MailSlot {
+            waiting,
+            workers: Arc::clone(&self.workers),
+        })
+    }
+}
+
+pub struct MailSlot {
+    waiting: OwnedSemaphorePermit,
+    workers: Arc<Semaphore>,
+}
+
+impl MailSlot {
+    pub fn send(
+        self,
+        email: String,
+        subject: &'static str,
+        body: String,
+        state: web::Data<AppState>,
+    ) {
+        #[cfg(test)]
+        SENT_MAILS
+            .lock()
+            .unwrap()
+            .push((email.clone(), body.clone()));
+
+        tokio::spawn(async move {
+            let _waiting = self.waiting;
+            let Ok(_worker) = self.workers.acquire().await else {
+                return;
+            };
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || send_email(&email, subject, body, &state)).await
+            {
+                log::error!("Email worker failed: {err}");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+static SENT_MAILS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub fn fill_mail_queue(state: &AppState) -> Vec<MailSlot> {
+    std::iter::from_fn(|| state.mail_queue.reserve().ok()).collect()
+}
+
+/// Bodies of all account mails to this address.
+#[cfg(test)]
+pub fn sent_mails(email: &str) -> Vec<String> {
+    SENT_MAILS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(recipient, _)| recipient == email)
+        .map(|(_, body)| body.clone())
+        .collect()
+}
+
+#[cfg(not(test))]
+fn message_builder(
+    email: &str,
+    subject: &str,
+    state: &AppState,
+) -> Result<lettre::message::MessageBuilder, Box<dyn std::error::Error>> {
+    Ok(Message::builder()
+        .from(format!("{} <{}>", state.sender_name, state.sender_email).parse()?)
+        .to(email.parse::<Address>()?.into())
+        .subject(subject))
+}
+
 pub fn send_email(email: &str, subject: &str, body: String, state: &web::Data<AppState>) {
     #[cfg(not(test))]
     {
         if let Some(ref mailer) = state.mailer {
             log::info!("Sending email to {email:?} with subject {subject:?}");
-            let message = Message::builder()
-                .from(
-                    format!("{} <{}>", state.sender_name, state.sender_email)
-                        .parse()
-                        .unwrap(),
-                )
-                .to(email.parse().unwrap())
-                .subject(subject)
-                .header(ContentType::TEXT_HTML)
-                .body(body)
-                .unwrap();
+            let result = message_builder(email, subject, state)
+                .and_then(|builder| Ok(builder.header(ContentType::TEXT_HTML).body(body)?))
+                .and_then(|message| Ok(mailer.send(&message)?));
 
-            match mailer.send(&message) {
+            match result {
                 Ok(_) => log::info!("Email sent to {email:?} with subject {subject:?}"),
                 Err(e) => {
                     log::error!("Could not send email to {email:?} with subject {subject:?}: {e:?}")
@@ -448,18 +554,11 @@ fn send_email_with_attachment_blocking<T: IntoBody>(
                     ),
                 );
 
-            let message = lettre::Message::builder()
-                .from(
-                    format!("{} <{}>", state.sender_name, state.sender_email)
-                        .parse()
-                        .unwrap(),
-                )
-                .to(email.parse().unwrap())
-                .subject(subject)
-                .multipart(multipart)
-                .unwrap();
+            let result = message_builder(email, subject, state)
+                .and_then(|builder| Ok(builder.multipart(multipart)?))
+                .and_then(|message| Ok(mailer.send(&message)?));
 
-            match mailer.send(&message) {
+            match result {
                 Ok(_) => log::info!(
                     "Email sent to {email:?} with subject {subject:?} and attachment {attachment_filename:?}"
                 ),

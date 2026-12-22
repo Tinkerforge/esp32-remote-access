@@ -1646,6 +1646,7 @@ mod tests {
             brand: Default::default(),
             keys_in_use: Mutex::new(HashSet::new()),
             hasher: Default::default(),
+            mail_queue: Default::default(),
         });
         let server = actix_web::rt::spawn(run_server(
             bridge.clone(),

@@ -164,7 +164,7 @@ class UserComponent extends Component<Record<string, never>, State> {
                 </Form.Group>}
                 <Form.Group className="pb-3" controlId="userName">
                     <Form.Label className="text-muted">{t("name")}</Form.Label>
-                    <Form.Control required type="text" value={this.state.user.name} onChange={(e) => {
+                    <Form.Control required type="text" maxLength={64} value={this.state.user.name} onChange={(e) => {
                         this.setState({user: {...this.state.user, name: (e.target as HTMLInputElement).value}, isDirty: true, nameIsValid: true});
                     }} isInvalid={!this.state.nameIsValid} />
                     <Form.Control.Feedback type="invalid">

@@ -20,6 +20,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
+    time::Duration,
 };
 
 use actix_web::{http::StatusCode, HttpRequest, HttpResponse, ResponseError};
@@ -246,6 +247,119 @@ impl ShrinkableRateLimiter for IPRateLimiter {
     }
 }
 
+pub struct RegisterRateLimiter {
+    per_ip: RateLimiter<
+        String,
+        dashmap::DashMap<String, InMemoryState>,
+        QuantaClock,
+        governor::middleware::NoOpMiddleware<governor::clock::QuantaInstant>,
+    >,
+    aggregate: governor::DefaultDirectRateLimiter,
+}
+
+impl Default for RegisterRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegisterRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            per_ip: RateLimiter::keyed(
+                Quota::with_period(Duration::from_secs(10 * 60))
+                    .unwrap()
+                    .allow_burst(NonZeroU32::new(10).unwrap()),
+            ),
+            aggregate: RateLimiter::direct(
+                Quota::per_minute(NonZeroU32::new(2).unwrap())
+                    .allow_burst(NonZeroU32::new(100).unwrap()),
+            ),
+        }
+    }
+
+    pub fn check(&self, req: &HttpRequest) -> actix_web::Result<()> {
+        let ip = ip_from_req(req)?;
+        self.per_ip.check_key(&ip).map_err(|err| {
+            log::warn!("Registration limit reached for {ip}");
+            RateLimitError::new(err, self.per_ip.clock().now())
+        })?;
+        self.aggregate.check().map_err(|err| {
+            log::warn!("Global registration limit reached");
+            RateLimitError::new(err, self.aggregate.clock().now())
+        })?;
+        Ok(())
+    }
+}
+
+impl ShrinkableRateLimiter for RegisterRateLimiter {
+    fn shrink(&self) {
+        self.per_ip.retain_recent();
+        self.per_ip.shrink_to_fit();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AccountMail {
+    Verification,
+    Recovery,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct AccountMailKey {
+    kind: AccountMail,
+    recipient: String,
+}
+
+/// Limits the mails per recipient, no matter who requests them.
+///
+/// Each kind has its own budget, so a refused mail always means that the
+/// recipient recently got mails of the same kind.
+pub struct AccountMailLimiter(
+    RateLimiter<
+        AccountMailKey,
+        dashmap::DashMap<AccountMailKey, InMemoryState>,
+        QuantaClock,
+        governor::middleware::NoOpMiddleware<governor::clock::QuantaInstant>,
+    >,
+);
+
+impl Default for AccountMailLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AccountMailLimiter {
+    pub fn new() -> Self {
+        Self(RateLimiter::keyed(
+            Quota::with_period(Duration::from_secs(30 * 60))
+                .unwrap()
+                .allow_burst(NonZeroU32::new(3).unwrap()),
+        ))
+    }
+
+    /// Only call this if the mail is sent when it is allowed.
+    pub fn allow(&self, kind: AccountMail, recipient: &str) -> bool {
+        let key = AccountMailKey {
+            kind,
+            recipient: recipient.to_lowercase(),
+        };
+        let allowed = self.0.check_key(&key).is_ok();
+        if !allowed {
+            log::warn!("Mail limit reached for {key:?}");
+        }
+        allowed
+    }
+}
+
+impl ShrinkableRateLimiter for AccountMailLimiter {
+    fn shrink(&self) {
+        self.0.retain_recent();
+        self.0.shrink_to_fit();
+    }
+}
+
 pub struct GlobalSearchRateLimiter {
     per_ip: RateLimiter<
         IpAddr,
@@ -312,6 +426,43 @@ mod tests {
         assert!(limiter.check("192.0.2.1:2000".parse().unwrap()).is_err());
         // Both source ports must consume the same per-IP bucket.
         assert_eq!(limiter.per_ip.len(), 5);
+    }
+
+    fn request_from(ip: &str) -> actix_web::HttpRequest {
+        test::TestRequest::post()
+            .insert_header(("X-Forwarded-For", ip))
+            .to_http_request()
+    }
+
+    #[actix_web::test]
+    async fn registrations_are_limited_per_ip_and_globally() {
+        let limiter = super::RegisterRateLimiter::new();
+        for _ in 0..10 {
+            assert!(limiter.check(&request_from("192.0.2.1")).is_ok());
+        }
+        // Rejected requests must not use up the global limit.
+        for _ in 0..200 {
+            assert!(limiter.check(&request_from("192.0.2.1")).is_err());
+        }
+        for n in 0..90 {
+            assert!(limiter
+                .check(&request_from(&format!("198.51.100.{n}")))
+                .is_ok());
+        }
+        assert!(limiter.check(&request_from("192.0.2.2")).is_err());
+    }
+
+    #[actix_web::test]
+    async fn account_mails_are_limited_per_kind_and_recipient() {
+        use super::AccountMail::{Recovery, Verification};
+
+        let limiter = super::AccountMailLimiter::new();
+        for mail in ["a@test.invalid", "A@test.invalid", "a@TEST.invalid"] {
+            assert!(limiter.allow(Recovery, mail));
+        }
+        assert!(!limiter.allow(Recovery, "a@test.invalid"));
+        assert!(limiter.allow(Verification, "a@test.invalid"));
+        assert!(limiter.allow(Recovery, "b@test.invalid"));
     }
 
     #[actix_web::test]

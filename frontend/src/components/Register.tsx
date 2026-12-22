@@ -222,7 +222,7 @@ export class Register extends Component<Record<string, never>, RegisterState> {
         const form = <Form onSubmit={(e: SubmitEvent) => this.onSubmit(e)} noValidate>
                 <Form.Group className="mb-3" controlId="registerName">
                     <Form.Label>{t("name")}</Form.Label>
-                    <Form.Control autoComplete="name" name="Name" type="text" placeholder="John Doe" value={this.state.name} isInvalid={!this.state.nameValid} onChange={(e) => {
+                    <Form.Control autoComplete="name" name="Name" type="text" maxLength={64} placeholder="John Doe" value={this.state.name} isInvalid={!this.state.nameValid} onChange={(e) => {
                         const newName = (e.target as HTMLInputElement).value;
                         this.setState({
                             name: newName,

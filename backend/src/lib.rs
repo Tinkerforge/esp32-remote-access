@@ -96,6 +96,7 @@ pub struct AppState {
     pub brand: crate::branding::Brand,
     pub keys_in_use: Mutex<HashSet<uuid::Uuid>>,
     pub hasher: crate::hasher::HasherManager,
+    pub mail_queue: crate::utils::MailQueue,
 }
 
 pub const RECOVERY_TOKEN_LIFETIME_HOURS: i64 = 6;
@@ -423,6 +424,7 @@ pub(crate) mod tests {
             brand: crate::branding::Brand::default(),
             keys_in_use: Mutex::new(HashSet::new()),
             hasher: crate::hasher::HasherManager::default(),
+            mail_queue: crate::utils::MailQueue::default(),
         };
 
         web::Data::new(state)
@@ -506,6 +508,8 @@ pub(crate) mod tests {
         cfg.app_data(login_rate_limiter);
         cfg.app_data(device_rate_limiter);
         cfg.app_data(general_rate_limiter);
+        cfg.app_data(web::Data::new(rate_limit::RegisterRateLimiter::new()));
+        cfg.app_data(web::Data::new(rate_limit::AccountMailLimiter::new()));
         cfg.app_data(state);
         cfg.app_data(bridge_state);
         cfg.app_data(cache);

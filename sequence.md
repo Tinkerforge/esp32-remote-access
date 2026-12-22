@@ -35,6 +35,9 @@ sequenceDiagram
     Backend-->>User: Redirect to frontend with ?verified=true
 ```
 
+See [rate limits](api.md#rate-limits) for the limits on registrations and account
+mails.
+
 Names and emails are stored as plaintext; only the account private key is
 secretbox-encrypted. Verification links expire after one day. For unverified
 registrations, the periodic cleanup task retains the account and expired
@@ -350,7 +353,7 @@ sequenceDiagram
     participant Backend
     participant Mail as Email
     Browser->>Backend: GET /api/auth/start_recovery?email=...
-    Backend-->>Browser: 200 OK (also for unknown accounts and pending email changes)
+    Backend-->>Browser: 200 OK (also if no mail is sent)
     Backend->>Mail: Link to /recovery?token=UUID&email=...
     User->>Browser: Open link, enter new password, optionally load recovery file
     Browser->>Backend: POST /api/check_expiration {token_type: Recovery, token}

@@ -20,22 +20,28 @@
 use crate::{
     branding,
     error::Error,
+    models::lang::Lang,
+    rate_limit::{AccountMail, AccountMailLimiter},
     routes::auth::{
         login::{validate_password, FindBy},
+        register::send_verification_mail,
         VERIFICATION_EXPIRATION_DAYS,
     },
-    utils::{email_in_use, get_connection, lock_email, lock_user, send_email},
+    utils::{
+        check_new_email, check_new_name, email_in_use, get_connection, lock_email, lock_user,
+        MailSlot,
+    },
     AppState,
 };
 use actix_web::{put, web, HttpResponse, Responder};
 use askama::Template;
+use db_connector::models::users::User;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
 
-#[allow(unused)]
 #[derive(Template)]
 #[template(path = "email_change_notification_en.html")]
 struct EmailChangeNotificationEn {
@@ -46,7 +52,6 @@ struct EmailChangeNotificationEn {
     brand: branding::Brand,
 }
 
-#[allow(unused)]
 #[derive(Template)]
 #[template(path = "email_change_notification_de.html")]
 struct EmailChangeNotificationDe {
@@ -57,104 +62,50 @@ struct EmailChangeNotificationDe {
     brand: branding::Brand,
 }
 
-#[allow(unused)]
 fn send_email_change_notification(
-    name: String,
-    old_email: String,
-    lang: String,
-    state: web::Data<AppState>,
+    slot: MailSlot,
+    old_user: User,
+    lang: Lang,
+    state: &web::Data<AppState>,
     revert_id: uuid::Uuid,
 ) {
     // The fragment is not sent to the server, so the token stays out of the access log.
     let link = format!("{}/revert_email#token={revert_id}", state.frontend_url);
-    let (body, subject) = match lang.as_str() {
-        "de" => {
-            let template = EmailChangeNotificationDe {
-                name: name.to_string(),
-                sender_email: state.sender_email.clone(),
-                link: link.clone(),
-                lifetime_days: crate::EMAIL_REVERT_LIFETIME_DAYS,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "E-Mail-Adresse geändert"),
-                Err(e) => {
-                    log::error!("Failed to render German email change notification template for user '{name}': {e}");
-                    return;
-                }
+    let name = old_user.name;
+    let sender_email = state.sender_email.clone();
+    let lifetime_days = crate::EMAIL_REVERT_LIFETIME_DAYS;
+    let brand = state.brand;
+
+    let (body, subject) = match String::from(lang).as_str() {
+        "de" | "de-DE" => (
+            EmailChangeNotificationDe {
+                name,
+                sender_email,
+                link,
+                lifetime_days,
+                brand,
             }
-        }
-        _ => {
-            let template = EmailChangeNotificationEn {
-                name: name.to_string(),
-                sender_email: state.sender_email.clone(),
-                link: link.clone(),
-                lifetime_days: crate::EMAIL_REVERT_LIFETIME_DAYS,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Email address changed"),
-                Err(e) => {
-                    log::error!("Failed to render English email change notification template for user '{name}': {e}");
-                    return;
-                }
+            .render(),
+            "E-Mail-Adresse geändert",
+        ),
+        _ => (
+            EmailChangeNotificationEn {
+                name,
+                sender_email,
+                link,
+                lifetime_days,
+                brand,
             }
-        }
+            .render(),
+            "Email address changed",
+        ),
     };
 
-    log::info!("Sending email change notification to '{old_email}' for user '{name}'");
-    send_email(&old_email, subject, body, &state);
-}
-
-#[allow(unused)]
-fn send_verification_mail(
-    name: String,
-    email: String,
-    lang: String,
-    state: web::Data<AppState>,
-    verification_id: uuid::Uuid,
-) {
-    let (body, subject) = match lang.as_str() {
-        "de" => {
-            let template = crate::routes::auth::register::VerifyEmailDETemplate {
-                name: &name,
-                link: &format!(
-                    "{}/api/auth/verify?id={}",
-                    state.frontend_url, verification_id
-                ),
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "E-Mail-Adresse bestätigen"),
-                Err(e) => {
-                    log::error!(
-                            "Failed to render German verification email template for user '{name}': {e}"
-                        );
-                    return;
-                }
-            }
-        }
-        _ => {
-            let template = crate::routes::auth::register::VerifyEmailENTemplate {
-                name: &name,
-                link: &format!(
-                    "{}/api/auth/verify?id={}",
-                    state.frontend_url, verification_id
-                ),
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Verify email address"),
-                Err(e) => {
-                    log::error!("Failed to render English verification email template for user '{name}': {e}");
-                    return;
-                }
-            }
-        }
-    };
-
-    log::info!("Sending verification email to '{email}' for user '{name}'");
-    send_email(&email, subject, body, &state);
+    let recipient = old_user.delivery_email.unwrap_or(old_user.email);
+    match body {
+        Ok(body) => slot.send(recipient, subject, body, state.clone()),
+        Err(e) => log::error!("Failed to render email change notification template: {e}"),
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema, Validate, Clone)]
@@ -174,9 +125,11 @@ pub struct UpdateUserSchema {
     request_body = UpdateUserSchema,
     responses(
         (status = 200, description = "Update was successful."),
-        (status = 400, description = "The email address changed, but the login key is missing."),
+        (status = 400, description = "The name or email address is invalid, or the email address changed, but the login key is missing."),
         (status = 401, description = "Access JWT is missing/invalid or the login key is incorrect."),
-        (status = 409, description = "The email address is in use or another email change is pending.")
+        (status = 409, description = "The email address is in use or another email change is pending."),
+        (status = 429, description = "Too many emails were sent to the new address."),
+        (status = 503, description = "The mail queue is full.")
     ),
     security(
         ("jwt" = [])
@@ -187,7 +140,8 @@ pub async fn update_user(
     state: web::Data<AppState>,
     new_user: actix_web_validator::Json<UpdateUserSchema>,
     uid: crate::models::uuid::Uuid,
-    #[cfg(not(test))] lang: crate::models::lang::Lang,
+    mail_limiter: web::Data<AccountMailLimiter>,
+    lang: Lang,
 ) -> Result<impl Responder, actix_web::Error> {
     use db_connector::schema::users::dsl::*;
 
@@ -198,28 +152,31 @@ pub async fn update_user(
         .ok_or(Error::InternalError)?
         .naive_utc();
 
-    let (current_email, pending_email): (String, Option<String>) = {
+    let (current_name, current_email, pending_email): (String, String, Option<String>) = {
         let mut conn = get_connection(&state).await?;
         users
             .find(uid)
-            .select((email, old_email))
+            .select((name, email, old_email))
             .first(&mut conn)
             .await
             .optional()
             .map_err(Error::from)?
             .ok_or(Error::Unauthorized)?
     };
+    if new_user.name != current_name {
+        check_new_name(&new_user.name)?;
+    }
     let validated = if normalized_email == current_email {
         None
     } else if pending_email.is_some() {
         return Err(Error::EmailChangePending.into());
     } else {
+        check_new_email(&new_user.email)?;
         let key = new_user.login_key.as_ref().ok_or(Error::PasswordRequired)?;
         Some(validate_password(key, FindBy::Uuid(uid), &state).await?)
     };
 
     let mut conn = get_connection(&state).await?;
-    #[allow(unused)]
     let (old_user, change) = conn
         .transaction::<_, Error, _>(async |conn| {
             let old_user = lock_user(conn, uid).await.map_err(|err| match err {
@@ -244,6 +201,11 @@ pub async fn update_user(
                 lock_email(conn, &normalized_email).await?;
                 if email_in_use(conn, &normalized_email, Some(uid)).await? {
                     return Err(Error::UserAlreadyExists);
+                }
+                let verification_slot = state.mail_queue.reserve()?;
+                let notification_slot = state.mail_queue.reserve()?;
+                if !mail_limiter.allow(AccountMail::Verification, &normalized_email) {
+                    return Err(Error::TooManyMails);
                 }
 
                 // Older tokens could confirm the new address or recover the
@@ -274,6 +236,8 @@ pub async fn update_user(
                         delivery_email: old_user.delivery_email.clone(),
                         created: chrono::Utc::now().naive_utc(),
                     },
+                    verification_slot,
+                    notification_slot,
                 ))
             } else {
                 None
@@ -298,7 +262,7 @@ pub async fn update_user(
                 ))
                 .execute(conn)
                 .await?;
-            if let Some((verify, revert)) = &change {
+            if let Some((verify, revert, _, _)) = &change {
                 diesel::insert_into(db_connector::schema::verification::table)
                     .values(verify)
                     .execute(conn)
@@ -313,42 +277,16 @@ pub async fn update_user(
         .await?;
     drop(conn);
 
-    if let Some((verify, revert)) = change {
-        #[cfg(test)]
-        let _ = (verify, revert);
-
-        #[cfg(not(test))]
-        {
-            let runtime_handle = tokio::runtime::Handle::current();
-            let verification_name = new_user.name.clone();
-            let verification_email = new_user.email.clone();
-            let old_user_name = old_user.name.clone();
-            let old_user_email = old_user
-                .delivery_email
-                .clone()
-                .unwrap_or_else(|| old_user.email.clone());
-            let verification_state = state.clone();
-            let notification_state = state.clone();
-            let verification_lang: String = lang.into();
-            let notification_lang = verification_lang.clone();
-
-            drop(runtime_handle.spawn_blocking(move || {
-                send_verification_mail(
-                    verification_name,
-                    verification_email,
-                    verification_lang,
-                    verification_state,
-                    verify.id,
-                );
-                send_email_change_notification(
-                    old_user_name,
-                    old_user_email,
-                    notification_lang,
-                    notification_state,
-                    revert.id,
-                );
-            }));
-        }
+    if let Some((verify, revert, verification_slot, notification_slot)) = change {
+        send_verification_mail(
+            verification_slot,
+            &new_user.name,
+            verify.id,
+            new_user.email.clone(),
+            &state,
+            lang.clone(),
+        );
+        send_email_change_notification(notification_slot, old_user, lang, &state, revert.id);
     }
 
     Ok(HttpResponse::Ok())
@@ -432,6 +370,72 @@ pub mod tests {
         update["login_key"] = serde_json::json!(key);
         assert_eq!(send_update(&token, &update).await, 200);
         assert_eq!(get_test_user(&new_mail).await.id, before.id);
+    }
+
+    #[actix_web::test]
+    async fn only_changed_names_are_checked() {
+        use db_connector::schema::users::dsl::*;
+
+        let (mut user, mail) = TestUser::random().await;
+        let token = user.login().await.to_string();
+        let key = user.get_login_key().await;
+        let long_name = "a".repeat(200);
+        let mut conn = test_connection_pool().get().await.unwrap();
+        diesel::update(users.filter(email.eq(&mail)))
+            .set(name.eq(&long_name))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let new_mail = format!("changed_{mail}");
+        defer_async!({
+            let inner_mail = new_mail.clone();
+            async move { delete_user(&inner_mail).await }
+        });
+
+        for new_name in ["b".repeat(65), "Te\nst".to_string()] {
+            let update = serde_json::json!({"name": new_name, "email": mail});
+            assert_eq!(send_update(&token, &update).await, 400);
+        }
+        let update =
+            serde_json::json!({"name": long_name, "email": format!("a..{mail}"), "login_key": key});
+        assert_eq!(send_update(&token, &update).await, 400);
+        assert_eq!(get_test_user(&mail).await.name, long_name);
+
+        let update = serde_json::json!({"name": long_name, "email": new_mail, "login_key": key});
+        assert_eq!(send_update(&token, &update).await, 200);
+
+        let verification_mail = crate::utils::sent_mails(&new_mail).pop().unwrap();
+        assert!(verification_mail.contains("/api/auth/verify?id="));
+        let notification = crate::utils::sent_mails(&mail).pop().unwrap();
+        assert!(notification.contains("/revert_email#token="));
+        assert!(notification.contains(&long_name));
+    }
+
+    #[actix_web::test]
+    async fn email_change_is_refused_when_the_mail_limit_is_reached() {
+        let (mut user, mail) = TestUser::random().await;
+        let token = user.login().await.to_string();
+        let key = user.get_login_key().await;
+        let before = get_test_user(&mail).await;
+        let new_mail = format!("changed_{mail}");
+
+        let limiter = web::Data::new(AccountMailLimiter::new());
+        while limiter.allow(AccountMail::Verification, &new_mail) {}
+        let app = App::new()
+            .configure(configure)
+            .app_data(limiter)
+            .service(update_user)
+            .wrap(crate::middleware::jwt::JwtMiddleware);
+        let app = test::init_service(app).await;
+        let req = test::TestRequest::put()
+            .uri("/update_user")
+            .set_json(serde_json::json!({
+                "name": before.name, "email": new_mail, "login_key": key
+            }))
+            .cookie(Cookie::new("access_token", token))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), 429);
+        assert_eq!(get_test_user(&mail).await, before);
     }
 
     #[actix_web::test]

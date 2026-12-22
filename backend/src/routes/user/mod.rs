@@ -265,6 +265,7 @@ pub mod tests {
             println!("A");
             let req = test::TestRequest::post()
                 .uri("/register")
+                .insert_header(("X-Forwarded-For", "123.123.123.2"))
                 .insert_header(ContentType::json())
                 .set_json(user)
                 .to_request();

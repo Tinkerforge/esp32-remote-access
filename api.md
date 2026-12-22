@@ -57,15 +57,15 @@ These routes do not require an access JWT.
 | --- | --- | --- |
 | GET | `/auth/generate_salt` | Return 24 random bytes; stateless |
 | GET | `/auth/get_login_salt?email=...` | Return stored login salt or cached synthetic salt |
-| POST | `/auth/register` | Register `name`, `email`, login key/salt and encrypted secret/nonce/salt; returns 201 |
+| POST | `/auth/register` | Register `name`, `email`, login key/salt and encrypted secret/nonce/salt; returns 201. Names can have 3 to 64 characters and no control characters |
 | GET | `/auth/verify?id=...` | Verify an emailed UUID and redirect to the frontend |
-| POST | `/auth/resend_verification` | Request another verification email with `{email}` |
+| POST | `/auth/resend_verification` | Request another verification email with `{email}`. Also returns 200 if the mail limit is reached, the last link then stays valid |
 | POST | `/auth/login` | Validate `{email, login_key}` and set site-wide cookies |
 | POST | `/auth/account_login` | Validate `{email, login_key}`, set account-scoped cookies and return `{id, refresh_expires_at}` |
 | POST | `/auth/migrate_session` | Consume the site-wide refresh session, set account-scoped cookies, remove the site-wide cookies and return `{id, refresh_expires_at}` |
 | GET | `/auth/jwt_refresh` | Rotate the refresh session and issue new cookies; requires refresh JWT. Below `/accounts/{account_id}` returns `{refresh_expires_at}`, the site-wide route returns an empty body. A rejected session also removes the cookies, a server error keeps them |
 | POST | `/accounts/{account_id}/auth/end_session` | Delete the account's refresh session named by the refresh cookie and clear the cookies. Succeeds without a valid session |
-| GET | `/auth/start_recovery?email=...` | Email a recovery link. Unknown accounts and accounts with a pending email change also return 200, but get no link |
+| GET | `/auth/start_recovery?email=...` | Email a recovery link. Unknown accounts, accounts with a pending email change and accounts that reached the mail limit also return 200, but get no link |
 | POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation. Deletes all refresh sessions and other recovery links of the account |
 | POST | `/auth/revert_email` | Undo an email change with the `{token}` that was sent to the previous address. Deletes all refresh sessions, recovery links and verification rows of the account. Already issued access JWTs stay valid until they expire |
 | GET | `/auth/service_token` | Return `OPTIONAL_SERVICE_AUTH_TOKEN` verbatim, without authentication; unset/empty returns 500 |
@@ -80,7 +80,7 @@ All require an access JWT.
 | --- | --- | --- |
 | GET | `/user/me` | Current account `id`, `name`, `email`, `has_old_charger` |
 | GET | `/user/get_secret` | Encrypted account `secret`, `secret_nonce`, `secret_salt` |
-| PUT | `/user/update_user` | Update `{name, email, login_key}`. Changing the email requires the current `login_key` and starts verification. Without the key it fails with 400, with a wrong one with 401 |
+| PUT | `/user/update_user` | Update `{name, email, login_key}`. Changing the email requires the current `login_key` and starts verification. Without the key it fails with 400, with a wrong one with 401. A changed name follows the rules of `/auth/register` |
 | PUT | `/user/update_password` | Verify `old_login_key`, store new login/encrypted-secret fields, delete all refresh sessions and recovery links of the account |
 | GET | `/user/logout?logout_all=false` | Delete current refresh session and clear cookies; `true` deletes all refresh sessions |
 | DELETE | `/user/delete` | Delete account, requiring `{login_key}` |
@@ -277,11 +277,24 @@ In normal builds, the shared login limiter allows 5 requests/second with burst
 verification resend. The device HTTP limiter allows 5 requests/minute with burst
 25 per `(device identifier, source IP)` for its guarded routes, including
 management, user authorization, self-unregistration and charge-log upload.
-`/check_expiration` uses 5 requests/second with burst 25 per source IP. These are
-limits on the handlers that explicitly check a limiter, not a global middleware
-limit on every route.
+`/check_expiration` uses 5 requests/second with burst 25 per source IP.
+`/auth/register` allows one request every 10 minutes with burst 10 per source IP,
+and 2/minute with burst 100 for all clients together. These are limits on the
+handlers that explicitly check a limiter, not a global middleware limit on every
+route.
 
 Rejected HTTP requests return 429, a plain-text wait message, and `retry-after`
 and `x-retry-after` headers in seconds. Tests lower the shared rates to 1 and the
-burst to 5. UDP global key searches have separate limits: 20/minute per IP and
-2/second aggregate with burst 4. See [rate_limit.rs](backend/src/rate_limit.rs).
+burst to 5, except for the registration and mail limits. UDP global key searches
+have separate limits: 20/minute per IP and 2/second aggregate with burst 4. See
+[rate_limit.rs](backend/src/rate_limit.rs).
+
+Account mails are also limited per recipient, independent of the source IP. An
+address gets up to three verification mails and three recovery mails at once,
+then one of each kind every 30 minutes. Above the limit, `/auth/start_recovery`
+and `/auth/resend_verification` return 200 without sending a mail, while
+`/auth/register` and email changes return 429 and change nothing. The
+notification about an email change is always sent. Up to 200 account mails wait
+for delivery. When this queue is full, routes that would send a mail return 503.
+Only `/auth/start_recovery` still returns 200, so it does not reveal accounts.
+The limits and the queue are kept in memory and are reset by a restart.

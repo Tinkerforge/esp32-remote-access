@@ -10,8 +10,9 @@ use uuid::Uuid;
 use crate::{
     branding,
     error::Error,
-    rate_limit::LoginRateLimiter,
-    utils::{self, get_connection},
+    models::lang::Lang,
+    rate_limit::{AccountMail, AccountMailLimiter, LoginRateLimiter},
+    utils::{get_connection, MailSlot},
     AppState,
 };
 
@@ -36,53 +37,37 @@ struct StartRecoveryENTemplate<'a> {
     brand: branding::Brand,
 }
 
-#[allow(unused)]
-fn send_email(
-    name: String,
+fn send_recovery_mail(
+    slot: MailSlot,
+    user: User,
     token_id: Uuid,
-    email: String,
-    state: web::Data<AppState>,
-    lang: String,
-) -> actix_web::Result<()> {
+    state: &web::Data<AppState>,
+    lang: Lang,
+) {
+    let email = user.delivery_email.unwrap_or(user.email);
     let link = format!(
         "{}/recovery?token={}&email={}",
         state.frontend_url, token_id, email
     );
+    let link = link.as_str();
+    let brand = state.brand;
+    let name = user.name.as_str();
 
-    let (body, subject) = match lang.as_str() {
-        "de" | "de-DE" => {
-            let template = StartRecoveryDETemplate {
-                name: &name,
-                link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(b) => (b, "Passwort Wiederherstellung"),
-                Err(e) => {
-                    log::error!("Failed to render German password recovery email template for user '{name}': {e}");
-                    return Err(Error::InternalError.into());
-                }
-            }
-        }
-        _ => {
-            let template = StartRecoveryENTemplate {
-                name: &name,
-                link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(b) => (b, "Password Recovery"),
-                Err(e) => {
-                    log::error!("Failed to render English password recovery email template for user '{name}': {e}");
-                    return Err(Error::InternalError.into());
-                }
-            }
-        }
+    let (body, subject) = match String::from(lang).as_str() {
+        "de" | "de-DE" => (
+            StartRecoveryDETemplate { name, link, brand }.render(),
+            "Passwort Wiederherstellung",
+        ),
+        _ => (
+            StartRecoveryENTemplate { name, link, brand }.render(),
+            "Password Recovery",
+        ),
     };
 
-    utils::send_email(&email, subject, body, &state);
-
-    Ok(())
+    match body {
+        Ok(body) => slot.send(email, subject, body, state.clone()),
+        Err(e) => log::error!("Failed to render password recovery email template: {e}"),
+    }
 }
 
 /// Start the process of account recovery.
@@ -92,7 +77,7 @@ fn send_email(
         StartRecoveryQuery
     ),
     responses(
-        (status = 200, description = "Request was successful"),
+        (status = 200, description = "Request was accepted. Also returned if no email is sent."),
         (status = 500, description = "Internal server error"),
     )
 )]
@@ -101,8 +86,9 @@ pub async fn start_recovery(
     query: web::Query<StartRecoveryQuery>,
     state: web::Data<AppState>,
     rate_limiter: web::Data<LoginRateLimiter>,
+    mail_limiter: web::Data<AccountMailLimiter>,
     req: HttpRequest,
-    #[cfg(not(test))] lang: crate::models::lang::Lang,
+    lang: Lang,
 ) -> actix_web::Result<impl Responder> {
     rate_limiter.check(query.email.to_lowercase(), &req)?;
 
@@ -112,7 +98,7 @@ pub async fn start_recovery(
     // The token is issued under the same lock that email changes take, so it
     // always belongs to the address it is sent to.
     let mut conn = get_connection(&state).await?;
-    let user = conn
+    let recovery = conn
         .transaction::<_, Error, _>(async |conn| {
             use db_connector::schema::recovery_tokens::dsl::*;
             use db_connector::schema::users::dsl as users;
@@ -131,6 +117,14 @@ pub async fn start_recovery(
             if user.email_change_pending() {
                 return Ok(None);
             }
+            // An error would reveal that the account exists.
+            let Ok(mail_slot) = state.mail_queue.reserve() else {
+                return Ok(None);
+            };
+            // The links from the last mails stay valid.
+            if !mail_limiter.allow(AccountMail::Recovery, &user.email) {
+                return Ok(None);
+            }
 
             let token = RecoveryToken {
                 id: token_id,
@@ -141,53 +135,14 @@ pub async fn start_recovery(
                 .values(token)
                 .execute(conn)
                 .await?;
-            Ok(Some(user))
+            Ok(Some((user, mail_slot)))
         })
         .await?;
     drop(conn);
-    #[allow(unused)]
-    let Some(user) = user
-    else {
-        return Ok(HttpResponse::Ok());
-    };
 
-    #[cfg(not(test))]
-    drop(tokio::task::spawn_blocking(move || {
-        let email = if let Some(email) = user.delivery_email {
-            email
-        } else {
-            user.email
-        };
-
-        log::info!(
-            "Sending password recovery email to '{}' for user '{}'",
-            email,
-            user.name
-        );
-        match send_email(
-            user.name.clone(),
-            token_id,
-            email.clone(),
-            state.clone(),
-            lang.into(),
-        ) {
-            Ok(()) => {
-                log::info!(
-                    "Password recovery email sent successfully to '{}' for user '{}'",
-                    email,
-                    user.name
-                );
-            }
-            Err(e) => {
-                log::error!(
-                    "Failed to send password recovery email to '{}' for user '{}': {:?}",
-                    email,
-                    user.name,
-                    e
-                );
-            }
-        }
-    }));
+    if let Some((user, mail_slot)) = recovery {
+        send_recovery_mail(mail_slot, user, token_id, &state, lang);
+    }
 
     Ok(HttpResponse::Ok())
 }
@@ -265,6 +220,58 @@ pub mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
+    }
+
+    async fn count_tokens(mail: &str) -> i64 {
+        use db_connector::schema::recovery_tokens::dsl::*;
+
+        let uid = get_test_uuid(mail).await.unwrap();
+        let mut conn = test_connection_pool().get().await.unwrap();
+        recovery_tokens
+            .filter(user_id.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap()
+    }
+
+    #[actix_web::test]
+    async fn recovery_mails_are_limited_per_recipient() {
+        let (_user, mail) = TestUser::random().await;
+        let sent_before = crate::utils::sent_mails(&mail).len();
+        let app = test::init_service(App::new().configure(configure).service(start_recovery)).await;
+
+        for n in 0..6 {
+            let req = TestRequest::get()
+                .uri(&format!("/start_recovery?email={mail}"))
+                .insert_header(("X-Forwarded-For", format!("10.99.98.{n}")))
+                .to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), 200);
+        }
+
+        assert_eq!(crate::utils::sent_mails(&mail).len() - sent_before, 3);
+        assert_eq!(count_tokens(&mail).await, 3);
+    }
+
+    #[actix_web::test]
+    async fn full_mail_queue_does_not_reveal_accounts() {
+        let (_user, mail) = TestUser::random().await;
+        let state = crate::tests::create_test_state(None);
+        let _slots = crate::utils::fill_mail_queue(&state);
+        let app = test::init_service(
+            App::new()
+                .configure(configure)
+                .app_data(state)
+                .service(start_recovery),
+        )
+        .await;
+
+        let req = TestRequest::get()
+            .uri(&format!("/start_recovery?email={mail}"))
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), 200);
+        assert_eq!(count_tokens(&mail).await, 0);
     }
 
     #[actix_web::test]

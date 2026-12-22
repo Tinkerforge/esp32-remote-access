@@ -615,6 +615,7 @@ mod tests {
             brand: Default::default(),
             keys_in_use: Mutex::new(HashSet::from([key])),
             hasher: Default::default(),
+            mail_queue: Default::default(),
         });
         let (session, _response) = browser_session();
         let (mut other, _other_response) = browser_session();

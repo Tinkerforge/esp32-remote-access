@@ -1,5 +1,4 @@
 use actix_web::{post, web, HttpRequest, HttpResponse, Responder};
-use askama::Template;
 use chrono::Days;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
@@ -7,85 +6,29 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
-    branding, error::Error, rate_limit::LoginRateLimiter,
-    routes::auth::VERIFICATION_EXPIRATION_DAYS, utils::get_connection, AppState,
+    error::Error,
+    models::lang::Lang,
+    rate_limit::{AccountMail, AccountMailLimiter, LoginRateLimiter},
+    routes::auth::{register::send_verification_mail, VERIFICATION_EXPIRATION_DAYS},
+    utils::get_connection,
+    AppState,
 };
 
 use db_connector::models::{users::User, verification::Verification};
-
-#[derive(Template)]
-#[template(path = "email_verification_en.html")]
-pub struct VerifyEmailENTemplate<'a> {
-    pub name: &'a str,
-    pub link: &'a str,
-    pub brand: branding::Brand,
-}
-
-#[derive(Template)]
-#[template(path = "email_verification_de.html")]
-pub struct VerifyEmailDETemplate<'a> {
-    pub name: &'a str,
-    pub link: &'a str,
-    pub brand: branding::Brand,
-}
 
 #[derive(Deserialize, ToSchema, Serialize)]
 pub struct ResendSchema {
     pub email: String,
 }
 
-#[allow(unused)]
-fn send_verification_mail(
-    name: String,
-    id: Verification,
-    email: String,
-    state: web::Data<AppState>,
-    lang: String,
-) -> Result<(), actix_web::Error> {
-    let link = format!("{}/api/auth/verify?id={}", state.frontend_url, id.id);
-
-    let (body, subject) = match lang.as_str() {
-        "de" | "de-DE" => {
-            let template = VerifyEmailDETemplate {
-                name: &name,
-                link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Email verifizieren"),
-                Err(e) => {
-                    log::error!("Failed to render German verification email template for user '{name}': {e}");
-                    return Err(Error::InternalError.into());
-                }
-            }
-        }
-        _ => {
-            let template = VerifyEmailENTemplate {
-                name: &name,
-                link: &link,
-                brand: state.brand,
-            };
-            match template.render() {
-                Ok(body) => (body, "Verify email"),
-                Err(e) => {
-                    log::error!("Failed to render English verification email template for user '{name}': {e}");
-                    return Err(Error::InternalError.into());
-                }
-            }
-        }
-    };
-
-    crate::utils::send_email(&email, subject, body, &state);
-    Ok(())
-}
-
 /// Resend a verification email if user exists and not verified yet.
 #[utoipa::path(
     context_path = "/auth",
     responses(
-        (status = 200, description = "Verification email resent (or already verified but hidden)."),
+        (status = 200, description = "Verification email resent. Also returned if the account is already verified or recently got several emails."),
         (status = 400, description = "User not found"),
-        (status = 429, description = "Rate limit exceeded")
+        (status = 429, description = "Rate limit exceeded"),
+        (status = 503, description = "The mail queue is full")
     )
 )]
 #[post("/resend_verification")]
@@ -93,8 +36,9 @@ pub async fn resend_verification(
     state: web::Data<AppState>,
     data: web::Json<ResendSchema>,
     rate_limiter: web::Data<LoginRateLimiter>,
+    mail_limiter: web::Data<AccountMailLimiter>,
     req: HttpRequest,
-    #[cfg(not(test))] lang: crate::models::lang::Lang,
+    lang: Lang,
 ) -> actix_web::Result<impl Responder> {
     use db_connector::schema::users::dsl as u_dsl;
 
@@ -126,6 +70,11 @@ pub async fn resend_verification(
             if db_user.email_verified {
                 return Ok(None);
             }
+            let mail_slot = state.mail_queue.reserve()?;
+            // The link from the last mail stays valid.
+            if !mail_limiter.allow(AccountMail::Verification, &db_user.email) {
+                return Ok(None);
+            }
 
             let verify = Verification {
                 id: uuid::Uuid::new_v4(),
@@ -139,32 +88,15 @@ pub async fn resend_verification(
                 .values(&verify)
                 .execute(conn)
                 .await?;
-            Ok(Some((db_user, verify)))
+            Ok(Some((db_user, verify, mail_slot)))
         })
         .await?;
     drop(conn);
 
-    // silently return success for verified accounts
-    #[allow(unused)]
-    let Some((db_user, verify)) = resent
-    else {
-        return Ok(HttpResponse::Ok());
-    };
-
-    #[cfg(not(test))]
-    {
-        let user_name = db_user.name.clone();
-        let lang: String = lang.into();
-        let state_cpy = state.clone();
-        let email_cpy = data.email.clone();
-        drop(tokio::task::spawn_blocking(move || {
-            if let Err(e) = send_verification_mail(user_name, verify, email_cpy, state_cpy, lang) {
-                log::error!("Failed to resend verification mail: {e:?}");
-            }
-        }));
+    if let Some((db_user, verify, mail_slot)) = resent {
+        let recipient = db_user.delivery_email.unwrap_or(db_user.email);
+        send_verification_mail(mail_slot, &db_user.name, verify.id, recipient, &state, lang);
     }
-    #[cfg(test)]
-    let _ = verify;
 
     Ok(HttpResponse::Ok())
 }
@@ -342,6 +274,43 @@ mod tests {
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status().as_u16(), 400); // mapped from UserDoesNotExist
+    }
+
+    #[actix_web::test]
+    async fn last_link_stays_valid_when_the_mail_limit_is_reached() {
+        use db_connector::schema::verification::dsl::*;
+
+        let mail = format!("{}@test.invalid", uuid::Uuid::new_v4());
+        create_user(&mail).await;
+        let cleanup_mail = mail.clone();
+        crate::defer_async!(async move { delete_user(&cleanup_mail).await });
+        let sent_before = crate::utils::sent_mails(&mail).len();
+        let app =
+            test::init_service(App::new().configure(configure).service(resend_verification)).await;
+
+        for n in 0..6 {
+            let req = test::TestRequest::post()
+                .uri("/resend_verification")
+                .insert_header(("X-Forwarded-For", format!("10.98.97.{n}")))
+                .set_json(ResendSchema {
+                    email: mail.clone(),
+                })
+                .to_request();
+            assert_eq!(test::call_service(&app, req).await.status(), 200);
+        }
+
+        let mails = crate::utils::sent_mails(&mail);
+        assert_eq!(mails.len() - sent_before, 3);
+        let uid = crate::routes::user::tests::get_test_uuid(&mail)
+            .await
+            .unwrap();
+        let mut conn = db_connector::test_connection_pool().get().await.unwrap();
+        let current: Verification = verification
+            .filter(user.eq(uid))
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert!(mails.last().unwrap().contains(&current.id.to_string()));
     }
 
     #[actix_web::test]
