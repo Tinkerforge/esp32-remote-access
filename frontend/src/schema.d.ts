@@ -235,6 +235,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/revert_email": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Undo an email change and end all sessions of the account. */
+        post: operations["revert_email"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/service_token": {
         parameters: {
             query?: never;
@@ -1003,6 +1020,10 @@ export interface components {
             token: string;
             use_once: boolean;
         };
+        RevertEmailSchema: {
+            /** @description Token from the link that was sent to the previous address. */
+            token: string;
+        };
         SelfdestructSchema: {
             /** Format: int32 */
             id?: number | null;
@@ -1030,6 +1051,8 @@ export interface components {
         };
         UpdateUserSchema: {
             email: string;
+            /** @description Current login key. Required to change the email address. */
+            login_key?: number[] | null;
             name: string;
         };
         UserAuth: {
@@ -1443,6 +1466,42 @@ export interface operations {
             };
             /** @description Rate limit exceeded */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    revert_email: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevertEmailSchema"];
+            };
+        };
+        responses: {
+            /** @description The previous address is active again. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The link is invalid, expired or already used. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The previous address is used by another account. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2342,6 +2401,27 @@ export interface operations {
         responses: {
             /** @description Update was successful. */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The email address changed, but the login key is missing. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Access JWT is missing/invalid or the login key is incorrect. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The email address is in use or another email change is pending. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

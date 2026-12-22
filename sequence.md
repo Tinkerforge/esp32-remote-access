@@ -303,12 +303,16 @@ device data and the existing recovery file.
 
 ## Change account email
 
-`PUT /api/user/update_user` accepts `{name, email}` with an access JWT. Account
+`PUT /api/user/update_user` accepts `{name, email, login_key}` with an access
+JWT. `login_key` is derived from the current password and is only required if the
+lowercase email changes. The backend checks it before the change and rejects the
+change if the password was changed in the meantime. Account
 lookup uses a lowercase email, while `delivery_email` retains the submitted
 spelling for mail delivery. When changing email, the backend saves the previous
 email/delivery address, sets `email_verified=false`, creates a one-day
 verification row, sends verification to the new address and notifies the old
-address. Another email change while one is pending returns 409.
+address. Another email change while one is pending returns 409. No recovery links
+are sent or accepted until the new address is confirmed.
 
 Following `/api/auth/verify?id=...` marks the account verified, clears the saved
 old addresses and deletes the verification row. If the verification expires,
@@ -317,8 +321,24 @@ and verified state. The account key and device keys do not change with the
 email address. Login requires a verified account; changing email does not itself
 delete existing refresh sessions.
 
+The notification to the old address contains a link to
+`/revert_email#token=UUID`, which works for seven days, also after the new
+address was confirmed. The token is in the fragment, so it does not appear in
+access logs, and the page removes it from the address bar. The page asks for a
+click before it calls
+`POST /api/auth/revert_email`, because mail scanners open links on their own. The
+backend then restores the old address as verified, and deletes all refresh
+sessions, recovery links and verification rows of the account. A login that
+checked the password before the revert gets no session afterwards. Already issued
+access JWTs stay valid until they expire. Revert links of
+later changes become invalid, links of earlier changes stay valid. Until a link
+expires, no other account can use its address. The password is not changed, so
+the user has to set a new one if somebody else knows it.
+
 Implementation: [update_user.rs](backend/src/routes/user/update_user.rs),
 [verify.rs](backend/src/routes/auth/verify.rs),
+[revert_email.rs](backend/src/routes/auth/revert_email.rs),
+[RevertEmail.tsx](frontend/src/pages/RevertEmail.tsx),
 [cleanup](backend/src/lib.rs).
 
 ## Password recovery
@@ -330,7 +350,7 @@ sequenceDiagram
     participant Backend
     participant Mail as Email
     Browser->>Backend: GET /api/auth/start_recovery?email=...
-    Backend-->>Browser: 200 OK (also for unknown accounts)
+    Backend-->>Browser: 200 OK (also for unknown accounts and pending email changes)
     Backend->>Mail: Link to /recovery?token=UUID&email=...
     User->>Browser: Open link, enter new password, optionally load recovery file
     Browser->>Backend: POST /api/check_expiration {token_type: Recovery, token}

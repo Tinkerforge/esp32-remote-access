@@ -98,12 +98,17 @@ export const SESSION_REQUEST_TIMEOUT = 30_000;
 export const publicClient = createClient<paths>({baseUrl: BACKEND});
 
 function retryUnauthorized(retry: (request: Request, response: Response) => Promise<Response>): Middleware {
+    // Sending a request consumes its body, so the retry needs a copy.
+    const copies = new WeakMap<Request, Request>();
     return {
+        onRequest({request}) {
+            copies.set(request, request.clone());
+        },
         async onResponse({request, response}) {
             if (response.status !== 401 || new URL(request.url).pathname.endsWith("/auth/jwt_refresh")) {
                 return response;
             }
-            return retry(request, response);
+            return retry(copies.get(request) ?? request, response);
         }
     };
 }
@@ -404,7 +409,7 @@ async function migrateLegacySession(): Promise<boolean> {
 }
 
 export async function refresh_access_token() {
-    if (window.location.pathname === "/recovery") {
+    if (["/recovery", "/revert_email"].includes(window.location.pathname)) {
         loggedIn.value = AppState.Recovery;
         return;
     }

@@ -68,6 +68,10 @@ pub enum Error {
     AuthorizationTokenAlreadyUsed,
     #[display("Another email change is already pending.")]
     EmailChangePending,
+    #[display("The current password is required to change the email address. Please reload the page and try again.")]
+    PasswordRequired,
+    #[display("Link is invalid, expired or already used")]
+    InvalidEmailRevert,
 }
 
 impl error::ResponseError for Error {
@@ -100,6 +104,8 @@ impl error::ResponseError for Error {
             Self::AuthorizationTokenInvalid => StatusCode::UNAUTHORIZED,
             Self::AuthorizationTokenAlreadyUsed => StatusCode::UNAUTHORIZED,
             Self::EmailChangePending => StatusCode::CONFLICT,
+            Self::PasswordRequired => StatusCode::BAD_REQUEST,
+            Self::InvalidEmailRevert => StatusCode::BAD_REQUEST,
         }
     }
 }

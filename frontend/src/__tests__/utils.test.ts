@@ -545,8 +545,8 @@ describe('utils', () => {
       logoutSpy = vi.spyOn(navbar, 'logout').mockImplementation(async () => { /* no-op */ }) as unknown as ReturnType<typeof vi.fn>;
     });
 
-    it('sets state to Recovery when on /recovery path', async () => {
-      window.history.replaceState(null, '', '/recovery');
+    it.each(['/recovery', '/revert_email'])('sets state to Recovery when on %s path', async (path) => {
+      window.history.replaceState(null, '', path);
       await utils.refresh_access_token();
       expect(utils.loggedIn.value).toBe(utils.AppState.Recovery);
     });
@@ -1215,6 +1215,24 @@ describe('utils', () => {
         '/api/accounts/account-1/auth/jwt_refresh',
         '/api/accounts/account-1/user/me',
       ]);
+    });
+
+    it('sends the body again and returns the error when the retry is rejected too', async () => {
+      serviceWorkerWithSecret('encoded');
+      const bodies: string[] = [];
+      fetch.mockImplementation(async (input) => {
+        const request = new Request(input);
+        if (request.url.endsWith('/auth/jwt_refresh')) return new Response(null, { status: 200 });
+        bodies.push(await request.text());
+        return new Response('Wrong username or password', { status: 401 });
+      });
+      const body = { name: 'Jane', email: 'jane@example.com', login_key: [1, 2] };
+
+      const { response, error } = await utils.fetchClient.PUT('/user/update_user', { body });
+
+      expect(response.status).toBe(401);
+      expect(error).toBe('Wrong username or password');
+      expect(bodies.map((sent) => JSON.parse(sent))).toEqual([body, body]);
     });
 
     it('returns a late 401 without refreshing an invalidated tab', async () => {

@@ -190,7 +190,8 @@ pub async fn lock_charger(conn: &mut AsyncPgConnection, cid: uuid::Uuid) -> Resu
 const EMAIL_LOCK_NAMESPACE: i32 = 0x656d61;
 
 /// Serialize claims on an email address until the transaction ends. Needed
-/// because uniqueness also covers addresses reserved in `old_email`.
+/// because uniqueness also covers addresses reserved in `old_email` and
+/// `email_reverts`.
 pub async fn lock_email(conn: &mut AsyncPgConnection, mail: &str) -> Result<(), Error> {
     diesel::sql_query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
         .bind::<diesel::sql_types::Integer, _>(EMAIL_LOCK_NAMESPACE)
@@ -206,17 +207,25 @@ pub async fn email_in_use(
     mail: &str,
     except: Option<uuid::Uuid>,
 ) -> Result<bool, Error> {
+    use db_connector::schema::email_reverts::dsl as reverts;
     use db_connector::schema::users::dsl::*;
 
-    let mut query = users
+    let mut accounts = users
         .filter(email.eq(mail).or(old_email.eq(mail)))
         .into_boxed();
+    let mut reserved = reverts::email_reverts
+        .filter(reverts::email.eq(mail))
+        .filter(reverts::created.ge(crate::email_revert_cutoff()))
+        .into_boxed();
     if let Some(except) = except {
-        query = query.filter(id.ne(except));
+        accounts = accounts.filter(id.ne(except));
+        reserved = reserved.filter(reverts::user_id.ne(except));
     }
-    Ok(diesel::select(diesel::dsl::exists(query))
-        .get_result(conn)
-        .await?)
+    Ok(
+        diesel::select(diesel::dsl::exists(accounts).or(diesel::dsl::exists(reserved)))
+            .get_result(conn)
+            .await?,
+    )
 }
 
 /// Mark an authorization token as used. Single-use tokens succeed only once.

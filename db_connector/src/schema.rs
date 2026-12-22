@@ -64,6 +64,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    email_reverts (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        email -> Varchar,
+        delivery_email -> Nullable<Varchar>,
+        created -> Timestamp,
+    }
+}
+
+diesel::table! {
     recovery_tokens (id) {
         id -> Uuid,
         user_id -> Uuid,
@@ -127,6 +137,7 @@ diesel::joinable!(authorization_tokens -> users (user_id));
 diesel::joinable!(device_grouping_members -> chargers (charger_id));
 diesel::joinable!(device_grouping_members -> device_groupings (grouping_id));
 diesel::joinable!(device_groupings -> users (user_id));
+diesel::joinable!(email_reverts -> users (user_id));
 diesel::joinable!(recovery_tokens -> users (user_id));
 diesel::joinable!(refresh_tokens -> users (user_id));
 diesel::joinable!(verification -> users (user));
@@ -139,6 +150,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     chargers,
     device_grouping_members,
     device_groupings,
+    email_reverts,
     recovery_tokens,
     refresh_tokens,
     users,

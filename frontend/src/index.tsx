@@ -36,6 +36,7 @@ import { Col, Form, Spinner } from 'react-bootstrap';
 import Modal from "react-bootstrap/Modal";
 import Button from "react-bootstrap/Button";
 import { Recovery } from './pages/Recovery.js';
+import { RevertEmail } from './pages/RevertEmail.js';
 import { Trans, useTranslation } from "react-i18next";
 import Median from "median-js-bridge";
 import { Footer } from "./components/Footer";
@@ -297,6 +298,7 @@ export function App() {
                     <Row className="align-items-center justify-content-center flex-grow-1 gap-3 m-0 my-3">
                         <Router>
                             <Route path="/recovery" component={Recovery} />
+                            <Route path="/revert_email" component={RevertEmail} />
                             <Route default component={NotFound} />
                         </Router>
                     </Row>

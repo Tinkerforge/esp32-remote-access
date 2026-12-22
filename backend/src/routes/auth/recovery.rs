@@ -94,7 +94,9 @@ pub async fn recovery(
             use db_connector::schema::verification::dsl as verification;
             use db_connector::schema::wg_keys::dsl as wg_keys;
 
-            lock_user(conn, user_id).await?;
+            if lock_user(conn, user_id).await?.email_change_pending() {
+                return Err(Error::InvalidRecoveryToken);
+            }
             let consumed = diesel::delete(
                 recovery_tokens::recovery_tokens
                     .filter(recovery_tokens::id.eq(recovery_key))
@@ -134,8 +136,6 @@ pub async fn recovery(
                 invalidated
             };
 
-            // The recovery link went to the current address, so a pending
-            // email change is confirmed like a verification would.
             diesel::delete(verification::verification.filter(verification::user.eq(user_id)))
                 .execute(conn)
                 .await?;
@@ -612,9 +612,10 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn recovery_confirms_pending_email_change() {
-        use db_connector::models::verification::Verification;
-        use db_connector::schema::{users, verification};
+    async fn no_recovery_through_pending_email_change() {
+        use crate::routes::auth::start_recovery::start_recovery;
+        use db_connector::models::recovery_tokens::RecoveryToken;
+        use db_connector::schema::{recovery_tokens, users};
 
         let (_user, mail) = TestUser::random().await;
         let uid = get_test_uuid(&mail).await.unwrap();
@@ -630,18 +631,45 @@ mod tests {
             .execute(&mut conn)
             .await
             .unwrap();
-        diesel::insert_into(verification::table)
-            .values(Verification::new(uid))
+        let before: User = users::table
+            .find(uid)
+            .select(User::as_select())
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+
+        let app = App::new()
+            .configure(configure)
+            .service(start_recovery)
+            .service(recovery);
+        let app = test::init_service(app).await;
+        let req = TestRequest::get()
+            .uri(&format!("/start_recovery?email={mail}"))
+            .insert_header(("X-Forwarded-For", "123.123.123.2"))
+            .to_request();
+        assert_eq!(test::call_service(&app, req).await.status(), 200);
+        let issued: i64 = recovery_tokens::table
+            .filter(recovery_tokens::user_id.eq(uid))
+            .count()
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(issued, 0);
+
+        let token = RecoveryToken {
+            id: uuid::Uuid::new_v4(),
+            user_id: uid,
+            created: chrono::Utc::now().timestamp(),
+        };
+        diesel::insert_into(recovery_tokens::table)
+            .values(&token)
             .execute(&mut conn)
             .await
             .unwrap();
-        let recovery_id = start_test_recovery(&mail).await;
-
-        let app = test::init_service(App::new().configure(configure).service(recovery)).await;
         let req = TestRequest::post()
             .uri("/recovery")
             .set_json(RecoverySchema {
-                recovery_key: recovery_id.to_string(),
+                recovery_key: token.id.to_string(),
                 new_login_key: generate_random_bytes_len(48),
                 new_login_salt: generate_random_bytes_len(48),
                 new_encrypted_secret: generate_random_bytes_len(48),
@@ -649,26 +677,16 @@ mod tests {
                 new_secret_salt: generate_random_bytes_len(48),
                 reused_secret: true,
             })
-            .append_header(ContentType::json())
             .to_request();
-        assert_eq!(test::call_service(&app, req).await.status(), 200);
+        assert_eq!(test::call_service(&app, req).await.status(), 400);
 
-        let u: User = users::table
+        let after: User = users::table
             .find(uid)
             .select(User::as_select())
             .get_result(&mut conn)
             .await
             .unwrap();
-        assert!(u.email_verified);
-        assert_eq!(u.old_email, None);
-        assert_eq!(u.old_delivery_email, None);
-        let tokens: i64 = verification::table
-            .filter(verification::user.eq(uid))
-            .count()
-            .get_result(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(tokens, 0);
+        assert_eq!(after, before);
     }
 
     #[actix_web::test]

@@ -17,6 +17,7 @@ test('change accountname', async ({page}) => {
   await openAccountSettings(page);
   await expect(page.getByLabel('Email-address')).toHaveValue(testUser1Email);
   await page.getByLabel('Email-address').fill(testUser2Email);
+  await page.getByPlaceholder('Password').fill(testPassword1);
   await page.getByLabel('Name').fill(testUserName2);
   const sentAfter = Math.floor(Date.now() / 1000);
   const updateResponse = page.waitForResponse((response) =>

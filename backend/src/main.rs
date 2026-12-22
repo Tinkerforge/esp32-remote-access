@@ -67,6 +67,7 @@ async fn cleanup_task(state: web::Data<AppState>) {
         if let Err(err) = async {
             clean_refresh_tokens(&mut conn).await;
             clean_recovery_tokens(&mut conn).await;
+            clean_email_reverts(&mut conn).await;
             clean_verification_tokens(&mut conn).await;
             clean_devices(&mut conn).await;
             Ok::<_, actix_web::Error>(())

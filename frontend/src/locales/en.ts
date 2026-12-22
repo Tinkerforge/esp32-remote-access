@@ -55,6 +55,17 @@ export const en = {
         "save_recovery_file_failed": "Failed to download recovery file with status code {{status}}: {{response}}",
         "save_recovery_file_wrong_password": "Wrong password. Could not decrypt secret.",
         "download": "Download",
+        "email_change_password": "Enter your current password to change the email address.",
+    },
+    "revert_email": {
+        "heading": "Undo email address change",
+        "body": "This restores your previous email address and signs you out on all devices. Signing out can take a few minutes.",
+        "submit": "Undo change",
+        "failed": "Undoing the change failed with status code {{status}}: {{response}}",
+        "success": "Your previous email address is active again.",
+        "success_password": "If you did not request the change, someone else knows your password. Set a new password now.",
+        "unreachable": "The server could not be reached. Please try again.",
+        "to_login": "To login",
     },
     "recovery": {
         "recovery": "Password recovery",

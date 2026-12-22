@@ -29,6 +29,7 @@ pub mod migrate_session;
 pub mod recovery;
 pub mod register;
 pub mod resend_verification;
+pub mod revert_email;
 pub mod service_token;
 pub mod start_recovery;
 pub mod verify;
@@ -45,6 +46,7 @@ pub fn configure(cfg: &mut ServiceConfig) {
         .service(jwt_refresh::jwt_refresh)
         .service(start_recovery::start_recovery)
         .service(recovery::recovery)
+        .service(revert_email::revert_email)
         .service(login::login)
         .service(login::account_login)
         // TODO: Remove after 2027-03-21 together with migrate_session.

@@ -45,6 +45,10 @@ interface State {
     user: UserState
     validated: boolean
     nameIsValid: boolean
+    emailIsValid: boolean
+    password: string
+    passwordIsValid: boolean
+    submitting: boolean
 }
 
 let email = "";
@@ -65,6 +69,10 @@ class UserComponent extends Component<Record<string, never>, State> {
             user: state,
             validated: false,
             nameIsValid: true,
+            emailIsValid: true,
+            password: "",
+            passwordIsValid: true,
+            submitting: false,
         }
 
         fetchClient.GET("/user/me", {credentials: "same-origin"}).then(({data, error, response}) => {
@@ -77,37 +85,57 @@ class UserComponent extends Component<Record<string, never>, State> {
         });
     }
 
+    emailChanged = () => this.state.isDirty && this.state.user.email.toLowerCase() !== email.toLowerCase();
+
     validateForm = () => {
         const nameIsValid = this.state.user.name.trim().length > 0;
+        const passwordIsValid = !this.emailChanged() || this.state.password.length > 0;
 
         this.setState({
             nameIsValid,
+            passwordIsValid,
             validated: true
         });
 
-        return nameIsValid;
+        return nameIsValid && passwordIsValid;
     }
 
     submit = async (e: SubmitEvent) => {
         e.preventDefault();
 
-        if (!this.validateForm()) {
+        if (this.state.submitting || !this.validateForm()) {
             return;
         }
 
-        const {response, error} = await fetchClient.PUT("/user/update_user", {body: this.state.user, credentials: "same-origin"});
-        const status = response.status;
-        if (status === 200) {
-            reloadPage();
-        } else if (error) {
-            showAlert(i18n.t("user.update_user_failed", {status, response: error}), "danger");
+        // The form can be edited while the password is hashed.
+        const {user, password} = this.state;
+        this.setState({submitting: true});
+        try {
+            let login_key: number[] | undefined;
+            if (this.emailChanged()) {
+                // The login salt is stored for every logged in account
+                const loginSalt = Base64.toUint8Array(activeAccount?.loginSalt ?? "");
+                login_key = [].slice.call(await generate_hash(password, loginSalt));
+            }
+
+            const {response, error} = await fetchClient.PUT("/user/update_user", {body: {...user, login_key}, credentials: "same-origin"});
+            const status = response.status;
+            if (status === 200) {
+                reloadPage();
+            } else if (status === 401 && login_key) {
+                this.setState({passwordIsValid: false});
+            } else if (error) {
+                showAlert(i18n.t("user.update_user_failed", {status, response: error}), "danger");
+            }
+        } finally {
+            this.setState({submitting: false});
         }
     }
 
     render() {
         const {t} = useTranslation("", {useSuspense: false, keyPrefix: "user"});
         return (<>
-            <Form onSubmit={this.submit} noValidate validated={this.state.validated}>
+            <Form onSubmit={this.submit} noValidate>
                 <Form.Group className="pb-3" controlId="userId">
                     <Form.Label className="text-muted">{t("user_id")}</Form.Label>
                     <Form.Control type="text" disabled value={this.state.user.id} className="bg-light" />
@@ -115,24 +143,35 @@ class UserComponent extends Component<Record<string, never>, State> {
                 <Form.Group className="pb-3" controlId="userEmail">
                     <Form.Label className="text-muted">{t("email")}</Form.Label>
                     <Form.Control required type="email" value={this.state.user.email} onChange={(e) => {
-                        this.setState({user: {...this.state.user, email: (e.target as HTMLInputElement).value}, isDirty: true});
-                    }} disabled={this.state.user.has_old_charger} />
+                        const input = e.target as HTMLInputElement;
+                        this.setState({user: {...this.state.user, email: input.value}, isDirty: true, emailIsValid: input.validity.valid});
+                    }} isInvalid={this.state.validated && !this.state.emailIsValid} disabled={this.state.user.has_old_charger} />
                     {this.state.user.has_old_charger &&
                         <Form.Text className="text-danger">
                             {t("email_change_disabled")}
                         </Form.Text>
                     }
                 </Form.Group>
+                {this.emailChanged() && <Form.Group className="pb-3" controlId="userEmailPassword">
+                    <Form.Label className="text-muted">{t("current_password")}</Form.Label>
+                    <PasswordComponent
+                        autoComplete="current-password"
+                        value={this.state.password}
+                        onChange={(password) => this.setState({password, passwordIsValid: true})}
+                        isInvalid={!this.state.passwordIsValid}
+                        invalidMessage={t("password_invalid")} />
+                    <Form.Text>{t("email_change_password")}</Form.Text>
+                </Form.Group>}
                 <Form.Group className="pb-3" controlId="userName">
                     <Form.Label className="text-muted">{t("name")}</Form.Label>
                     <Form.Control required type="text" value={this.state.user.name} onChange={(e) => {
-                        this.setState({user: {...this.state.user, name: (e.target as HTMLInputElement).value}, isDirty: true});
+                        this.setState({user: {...this.state.user, name: (e.target as HTMLInputElement).value}, isDirty: true, nameIsValid: true});
                     }} isInvalid={!this.state.nameIsValid} />
                     <Form.Control.Feedback type="invalid">
                         {t("invalid_name")}
                     </Form.Control.Feedback>
                 </Form.Group>
-                <Button type="submit" variant="primary" disabled={!this.state.isDirty}>
+                <Button type="submit" variant="primary" disabled={!this.state.isDirty || this.state.submitting}>
                     {t("save_changes")}
                 </Button>
             </Form>

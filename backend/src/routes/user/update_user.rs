@@ -20,13 +20,16 @@
 use crate::{
     branding,
     error::Error,
-    routes::auth::VERIFICATION_EXPIRATION_DAYS,
+    routes::auth::{
+        login::{validate_password, FindBy},
+        VERIFICATION_EXPIRATION_DAYS,
+    },
     utils::{email_in_use, get_connection, lock_email, lock_user, send_email},
     AppState,
 };
 use actix_web::{put, web, HttpResponse, Responder};
 use askama::Template;
-use diesel::{ExpressionMethods, QueryDsl};
+use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, RunQueryDsl as _};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -38,6 +41,8 @@ use validator::Validate;
 struct EmailChangeNotificationEn {
     name: String,
     sender_email: String,
+    link: String,
+    lifetime_days: i64,
     brand: branding::Brand,
 }
 
@@ -47,6 +52,8 @@ struct EmailChangeNotificationEn {
 struct EmailChangeNotificationDe {
     name: String,
     sender_email: String,
+    link: String,
+    lifetime_days: i64,
     brand: branding::Brand,
 }
 
@@ -56,12 +63,17 @@ fn send_email_change_notification(
     old_email: String,
     lang: String,
     state: web::Data<AppState>,
+    revert_id: uuid::Uuid,
 ) {
+    // The fragment is not sent to the server, so the token stays out of the access log.
+    let link = format!("{}/revert_email#token={revert_id}", state.frontend_url);
     let (body, subject) = match lang.as_str() {
         "de" => {
             let template = EmailChangeNotificationDe {
                 name: name.to_string(),
                 sender_email: state.sender_email.clone(),
+                link: link.clone(),
+                lifetime_days: crate::EMAIL_REVERT_LIFETIME_DAYS,
                 brand: state.brand,
             };
             match template.render() {
@@ -76,6 +88,8 @@ fn send_email_change_notification(
             let template = EmailChangeNotificationEn {
                 name: name.to_string(),
                 sender_email: state.sender_email.clone(),
+                link: link.clone(),
+                lifetime_days: crate::EMAIL_REVERT_LIFETIME_DAYS,
                 brand: state.brand,
             };
             match template.render() {
@@ -149,6 +163,9 @@ pub struct UpdateUserSchema {
     pub name: String,
     #[validate(email)]
     pub email: String,
+    /// Current login key. Required to change the email address.
+    #[schema(value_type = Option<Vec<u32>>)]
+    pub login_key: Option<Vec<u8>>,
 }
 
 /// Update basic user information.
@@ -156,7 +173,10 @@ pub struct UpdateUserSchema {
     context_path = "/user",
     request_body = UpdateUserSchema,
     responses(
-        (status = 200, description = "Update was successful.")
+        (status = 200, description = "Update was successful."),
+        (status = 400, description = "The email address changed, but the login key is missing."),
+        (status = 401, description = "Access JWT is missing/invalid or the login key is incorrect."),
+        (status = 409, description = "The email address is in use or another email change is pending.")
     ),
     security(
         ("jwt" = [])
@@ -178,9 +198,29 @@ pub async fn update_user(
         .ok_or(Error::InternalError)?
         .naive_utc();
 
+    let (current_email, pending_email): (String, Option<String>) = {
+        let mut conn = get_connection(&state).await?;
+        users
+            .find(uid)
+            .select((email, old_email))
+            .first(&mut conn)
+            .await
+            .optional()
+            .map_err(Error::from)?
+            .ok_or(Error::Unauthorized)?
+    };
+    let validated = if normalized_email == current_email {
+        None
+    } else if pending_email.is_some() {
+        return Err(Error::EmailChangePending.into());
+    } else {
+        let key = new_user.login_key.as_ref().ok_or(Error::PasswordRequired)?;
+        Some(validate_password(key, FindBy::Uuid(uid), &state).await?)
+    };
+
     let mut conn = get_connection(&state).await?;
     #[allow(unused)]
-    let (old_user, verify) = conn
+    let (old_user, change) = conn
         .transaction::<_, Error, _>(async |conn| {
             let old_user = lock_user(conn, uid).await.map_err(|err| match err {
                 Error::UserDoesNotExist => Error::Unauthorized,
@@ -189,7 +229,15 @@ pub async fn update_user(
 
             // Only set up verification if the normalized email changed.
             let email_changed = normalized_email != old_user.email;
-            let verify = if email_changed {
+            let change = if email_changed {
+                // Reject the change if the password changed since it was validated.
+                match &validated {
+                    None => return Err(Error::PasswordRequired),
+                    Some(validated) if validated.login_key != old_user.login_key => {
+                        return Err(Error::WrongCredentials);
+                    }
+                    Some(_) => {}
+                }
                 if old_user.old_email.is_some() {
                     return Err(Error::EmailChangePending);
                 }
@@ -213,11 +261,20 @@ pub async fn update_user(
                 .execute(conn)
                 .await?;
 
-                Some(db_connector::models::verification::Verification {
-                    id: uuid::Uuid::new_v4(),
-                    user: uid,
-                    expiration: exp,
-                })
+                Some((
+                    db_connector::models::verification::Verification {
+                        id: uuid::Uuid::new_v4(),
+                        user: uid,
+                        expiration: exp,
+                    },
+                    db_connector::models::email_reverts::EmailRevert {
+                        id: uuid::Uuid::new_v4(),
+                        user_id: uid,
+                        email: old_user.email.clone(),
+                        delivery_email: old_user.delivery_email.clone(),
+                        created: chrono::Utc::now().naive_utc(),
+                    },
+                ))
             } else {
                 None
             };
@@ -241,20 +298,24 @@ pub async fn update_user(
                 ))
                 .execute(conn)
                 .await?;
-            if let Some(verify) = &verify {
+            if let Some((verify, revert)) = &change {
                 diesel::insert_into(db_connector::schema::verification::table)
                     .values(verify)
                     .execute(conn)
                     .await?;
+                diesel::insert_into(db_connector::schema::email_reverts::table)
+                    .values(revert)
+                    .execute(conn)
+                    .await?;
             }
-            Ok((old_user, verify))
+            Ok((old_user, change))
         })
         .await?;
     drop(conn);
 
-    if let Some(verify) = verify {
+    if let Some((verify, revert)) = change {
         #[cfg(test)]
-        let _ = verify;
+        let _ = (verify, revert);
 
         #[cfg(not(test))]
         {
@@ -284,6 +345,7 @@ pub async fn update_user(
                     old_user_email,
                     notification_lang,
                     notification_state,
+                    revert.id,
                 );
             }));
         }
@@ -311,7 +373,7 @@ pub mod tests {
     use diesel::SelectableHelper;
     use diesel_async::RunQueryDsl as _AsyncRunQueryDsl;
 
-    pub async fn update_test_user(token: String, update: UpdateUserSchema) {
+    async fn send_update(token: &str, update: &serde_json::Value) -> u16 {
         let app = App::new()
             .configure(configure)
             .service(update_user)
@@ -324,7 +386,52 @@ pub mod tests {
             .cookie(Cookie::new("access_token", token))
             .to_request();
 
-        test::call_service(&app, req).await;
+        test::call_service(&app, req).await.status().as_u16()
+    }
+
+    /// Change the address of a logged in user that still has the password from
+    /// its creation. The address in `user` can be outdated.
+    pub async fn change_test_email(user: &TestUser, uid: uuid::Uuid, new_email: &str) -> u16 {
+        use db_connector::schema::users::dsl::*;
+
+        let token = user.get_access_token();
+        let mut conn = test_connection_pool().get().await.unwrap();
+        let (user_name, salt): (String, Vec<u8>) = users
+            .find(uid)
+            .select((name, login_salt))
+            .get_result(&mut conn)
+            .await
+            .unwrap();
+        let key = crate::routes::user::tests::hash_test_key(&user.password, &salt, None);
+        send_update(
+            token,
+            &serde_json::json!({"name": user_name, "email": new_email, "login_key": key}),
+        )
+        .await
+    }
+
+    #[actix_web::test]
+    async fn email_change_requires_password() {
+        let (mut user, mail) = TestUser::random().await;
+        let token = user.login().await.to_string();
+        let key = user.get_login_key().await;
+        let before = get_test_user(&mail).await;
+        let new_mail = format!("changed_{mail}");
+        defer_async!({
+            let inner_mail = new_mail.clone();
+            async move { delete_user(&inner_mail).await }
+        });
+
+        // The request of an older frontend without the key.
+        let mut update = serde_json::json!({"name": before.name, "email": new_mail});
+        assert_eq!(send_update(&token, &update).await, 400);
+        update["login_key"] = serde_json::json!(vec![1u8; key.len()]);
+        assert_eq!(send_update(&token, &update).await, 401);
+        assert_eq!(get_test_user(&mail).await, before);
+
+        update["login_key"] = serde_json::json!(key);
+        assert_eq!(send_update(&token, &update).await, 200);
+        assert_eq!(get_test_user(&new_mail).await.id, before.id);
     }
 
     #[actix_web::test]
@@ -354,13 +461,14 @@ pub mod tests {
         let user_schema = UpdateUserSchema {
             name: user.name.clone(),
             email: new_email.clone(),
+            login_key: Some(key.clone()),
         };
 
         let (token, _) = verify_and_login_user(mail, key).await;
         let req = test::TestRequest::put()
             .uri("/update_user")
             .set_json(user_schema)
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -389,7 +497,8 @@ pub mod tests {
     async fn test_existing_email() {
         let (mut user, mail) = TestUser::random().await;
         let (_user2, mail2) = TestUser::random().await;
-        let token = user.login().await;
+        let token = user.login().await.to_string();
+        let login_key = Some(user.get_login_key().await);
         let app = App::new()
             .configure(configure)
             .service(update_user)
@@ -402,21 +511,23 @@ pub mod tests {
         let user = UpdateUserSchema {
             name: user.name,
             email: user.email,
+            login_key,
         };
 
         let req = test::TestRequest::put()
             .uri("/update_user")
             .set_json(user)
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
-        assert!(resp.status().is_client_error());
+        assert_eq!(resp.status().as_u16(), 409);
     }
 
     #[actix_web::test]
     async fn test_update_name_keeps_verification() {
         let (mut user, mail) = TestUser::random().await;
-        let token = user.login().await;
+        let token = user.login().await.to_string();
+        let login_key = user.get_login_key().await;
 
         let app = App::new()
             .configure(configure)
@@ -429,12 +540,13 @@ pub mod tests {
         let update = UpdateUserSchema {
             name: "New Name".to_string(),
             email: db_user.email.clone(),
+            login_key: None,
         };
 
         let req = test::TestRequest::put()
             .uri("/update_user")
             .set_json(update)
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -452,8 +564,9 @@ pub mod tests {
             .set_json(UpdateUserSchema {
                 name: updated_user.name.clone(),
                 email: mail.to_uppercase(),
+                login_key: None,
             })
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status().as_u16(), 200);
@@ -486,8 +599,9 @@ pub mod tests {
             .set_json(UpdateUserSchema {
                 name: updated_user.name,
                 email: new_email.clone(),
+                login_key: Some(login_key),
             })
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status().as_u16(), 200);
@@ -496,7 +610,8 @@ pub mod tests {
     #[actix_web::test]
     async fn test_pending_email_change() {
         let (mut user, mail) = TestUser::random().await;
-        let token = user.login().await;
+        let token = user.login().await.to_string();
+        let login_key = user.get_login_key().await;
 
         let app = App::new()
             .configure(configure)
@@ -510,6 +625,7 @@ pub mod tests {
         let update = UpdateUserSchema {
             name: db_user.name.clone(),
             email: new_email.clone(),
+            login_key: Some(login_key.clone()),
         };
 
         defer_async!({
@@ -520,7 +636,7 @@ pub mod tests {
         let req = test::TestRequest::put()
             .uri("/update_user")
             .set_json(update)
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert!(resp.status().is_success());
@@ -532,8 +648,9 @@ pub mod tests {
             .set_json(UpdateUserSchema {
                 name: "Updated Name".to_string(),
                 email: new_email.clone(),
+                login_key: None,
             })
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status().as_u16(), 200);
@@ -548,12 +665,13 @@ pub mod tests {
         let update = UpdateUserSchema {
             name: db_user.name,
             email: another_email,
+            login_key: Some(login_key),
         };
 
         let req = test::TestRequest::put()
             .uri("/update_user")
             .set_json(update)
-            .cookie(Cookie::new("access_token", token))
+            .cookie(Cookie::new("access_token", &token))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status().as_u16(), 409); // Conflict status code

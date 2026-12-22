@@ -146,9 +146,7 @@ pub async fn login(
         &state,
         user.id,
         SessionScope::Legacy,
-        SessionCheck::Login {
-            login_key: &user.login_key,
-        },
+        SessionCheck::Login(&user),
     )
     .await?;
 
@@ -185,9 +183,7 @@ pub async fn account_login(
         &state,
         user.id,
         SessionScope::Account(user.id),
-        SessionCheck::Login {
-            login_key: &user.login_key,
-        },
+        SessionCheck::Login(&user),
     )
     .await?;
 
@@ -213,8 +209,9 @@ async fn authenticate(
 
 /// What must still hold when a session is issued.
 pub enum SessionCheck<'a> {
-    /// The user's login key hash is still the one the password was checked against.
-    Login { login_key: &'a str },
+    /// The email address and login key hash are still the ones of this user,
+    /// as returned by the password check.
+    Login(&'a User),
     /// The refresh token with this id still exists and is consumed.
     Rotate(uuid::Uuid),
 }
@@ -307,8 +304,8 @@ pub async fn create_refresh_token(
         conn.transaction::<_, Error, _>(async |conn| {
             let user = lock_user(conn, user_id).await?;
             match check {
-                SessionCheck::Login { login_key } => {
-                    if user.login_key != login_key {
+                SessionCheck::Login(checked) => {
+                    if user.login_key != checked.login_key || user.email != checked.email {
                         return Err(Error::WrongCredentials);
                     }
                     if !user.email_verified {
@@ -437,11 +434,29 @@ pub(crate) mod tests {
             .0
     }
 
-    async fn stored_login_key(state: &web::Data<AppState>, uid: uuid::Uuid) -> String {
-        crate::routes::user::get_user(state, uid)
-            .await
-            .unwrap()
-            .login_key
+    async fn stored_user(state: &web::Data<AppState>, uid: uuid::Uuid) -> User {
+        crate::routes::user::get_user(state, uid).await.unwrap()
+    }
+
+    #[actix_web::test]
+    async fn login_is_rejected_when_the_email_changed_after_the_password_check() {
+        let (user, _) = TestUser::random().await;
+        let uid = get_test_uuid(&user.mail).await.unwrap();
+        let state = create_test_state(None);
+        let mut checked = stored_user(&state, uid).await;
+        checked.email = format!("replaced_{}", checked.email);
+
+        let err = create_refresh_token(
+            &state,
+            uid,
+            SessionScope::Legacy,
+            SessionCheck::Login(&checked),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.as_response_error().status_code(), 401);
+        assert!(refresh_token_ids(&state, uid).await.is_empty());
     }
 
     #[actix_web::test]
@@ -457,14 +472,14 @@ pub(crate) mod tests {
         )
         .await;
         let mut expected: HashSet<_> = tokens.iter().map(|token| token.id).collect();
-        let key = stored_login_key(&state, uid).await;
+        let checked = stored_user(&state, uid).await;
 
         for _ in 0..3 {
             let (cookie, _) = create_refresh_token(
                 &state,
                 uid,
                 SessionScope::Legacy,
-                SessionCheck::Login { login_key: &key },
+                SessionCheck::Login(&checked),
             )
             .await
             .unwrap();
@@ -527,12 +542,12 @@ pub(crate) mod tests {
             (0..MAX_REFRESH_TOKENS_PER_USER).map(|_| expiration),
         )
         .await;
-        let key = stored_login_key(&state, uid).await;
+        let checked = stored_user(&state, uid).await;
         let (cookie, _) = create_refresh_token(
             &state,
             uid,
             SessionScope::Legacy,
-            SessionCheck::Login { login_key: &key },
+            SessionCheck::Login(&checked),
         )
         .await
         .unwrap();
@@ -586,14 +601,14 @@ pub(crate) mod tests {
             (0..MAX_REFRESH_TOKENS_PER_USER).map(|_| expiration),
         )
         .await;
-        let key = stored_login_key(&state, uid).await;
+        let checked = stored_user(&state, uid).await;
 
         let results = futures_util::future::join_all((0..20).map(|i| {
             create_refresh_token(
                 if i % 2 == 0 { &state } else { &other_state },
                 uid,
                 SessionScope::Legacy,
-                SessionCheck::Login { login_key: &key },
+                SessionCheck::Login(&checked),
             )
         }))
         .await;

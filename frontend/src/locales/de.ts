@@ -55,6 +55,17 @@ export const de ={
         "save_recovery_file_failed": "Herunterladen der Wiederherstellungsdatei mit dem Code {{status}} fehlgeschlagen: {{response}}",
         "save_recovery_file_wrong_password": "Falsches Passwort. Entschlüsselung fehlgeschlagen.",
         "download": "Herunterladen",
+        "email_change_password": "Gib dein aktuelles Passwort ein, um die E-Mail-Adresse zu ändern.",
+    },
+    "revert_email": {
+        "heading": "Änderung der E-Mail-Adresse rückgängig machen",
+        "body": "Damit wird deine vorherige E-Mail-Adresse wiederhergestellt und du wirst auf allen Geräten abgemeldet. Das Abmelden kann einige Minuten dauern.",
+        "submit": "Änderung rückgängig machen",
+        "failed": "Rückgängigmachen der Änderung mit dem Code {{status}} fehlgeschlagen: {{response}}",
+        "success": "Deine vorherige E-Mail-Adresse ist wieder aktiv.",
+        "success_password": "Falls du die Änderung nicht veranlasst hast, kennt jemand anderes dein Passwort. Setze jetzt ein neues Passwort.",
+        "unreachable": "Der Server ist nicht erreichbar. Bitte versuche es erneut.",
+        "to_login": "Zum Login",
     },
     "recovery": {
         "recovery": "Passwort zurücksetzen",

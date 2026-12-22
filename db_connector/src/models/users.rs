@@ -17,3 +17,10 @@ pub struct User {
     pub old_email: Option<String>,
     pub old_delivery_email: Option<String>,
 }
+
+impl User {
+    /// Whether the current address was set by an email change that is not confirmed yet.
+    pub fn email_change_pending(&self) -> bool {
+        !self.email_verified && self.old_email.is_some()
+    }
+}

@@ -157,6 +157,7 @@ erDiagram
     users ||--o{ refresh_tokens : "has sessions"
     users ||--o{ recovery_tokens : "recovers with"
     users ||--o{ verification : "verifies email with"
+    users ||--o{ email_reverts : "undoes email changes with"
     users ||--o{ device_groupings : "owns"
     device_groupings ||--o{ device_grouping_members : "contains"
     chargers ||--o{ device_grouping_members : "belongs to"
@@ -178,6 +179,7 @@ erDiagram
   grant access to a device. The frontend seals group names to the account key.
 - Authorization tokens carry use-once flags and creation/last-use timestamps.
   Refresh and recovery tokens and verification rows serve separate purposes.
+- `email_reverts` holds the previous address of each email change for seven days.
 
 Deleting a user cascades to their device access rows, WireGuard keys, all token
 and verification records, and device groupings, including grouping memberships.

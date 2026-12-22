@@ -167,6 +167,7 @@ describe('User Component', () => {
 
       fireEvent.change(nameInput, { target: { value: 'Jane Doe' } });
       fireEvent.change(emailInput, { target: { value: 'jane@example.com' } });
+      fireEvent.change(await screen.findByTestId('password-input'), { target: { value: 'MyPassword123!' } });
       fireEvent.click(submitButton);
 
       await waitFor(() => {
@@ -176,12 +177,89 @@ describe('User Component', () => {
             name: 'Jane Doe',
             email: 'jane@example.com',
             has_old_charger: false,
+            login_key: [1, 2, 3, 4],
           },
           credentials: 'same-origin',
         });
       });
 
       expect(reloadPage).toHaveBeenCalled();
+    });
+
+    it('updates the name without a password', async () => {
+      render(<User />);
+
+      fireEvent.change(await screen.findByDisplayValue('John Doe'), { target: { value: 'Jane Doe' } });
+      fireEvent.change(screen.getByDisplayValue('john@example.com'), { target: { value: 'John@example.com' } });
+      expect(screen.queryByTestId('password-input')).toBeNull();
+      fireEvent.click(screen.getByText('save_changes'));
+
+      await waitFor(() => expect(mockUtils.fetchClient.PUT).toHaveBeenCalled());
+      expect(mockUtils.fetchClient.PUT.mock.calls[0][1].body.login_key).toBeUndefined();
+      expect(mockUtils.generate_hash).not.toHaveBeenCalled();
+    });
+
+    it('requires the correct password to change the email address', async () => {
+      mockUtils.fetchClient.PUT.mockResolvedValue({
+        response: { status: 401 },
+        error: 'Wrong username or password',
+      });
+      render(<User />);
+
+      fireEvent.change(await screen.findByDisplayValue('john@example.com'), { target: { value: 'jane@example.com' } });
+      const passwordInput = await screen.findByTestId('password-input');
+      fireEvent.click(screen.getByText('save_changes'));
+      await waitFor(() => expect(passwordInput).toHaveClass('invalid'));
+      expect(mockUtils.fetchClient.PUT).not.toHaveBeenCalled();
+
+      fireEvent.change(passwordInput, { target: { value: 'wrongpassword' } });
+      await waitFor(() => expect(passwordInput).not.toHaveClass('invalid'));
+      fireEvent.click(screen.getByText('save_changes'));
+      await waitFor(() => expect(passwordInput).toHaveClass('invalid'));
+      expect(mockUtils.fetchClient.PUT).toHaveBeenCalledTimes(1);
+      expect(reloadPage).not.toHaveBeenCalled();
+      // Bootstrap would style the wrong password as valid.
+      expect(passwordInput.closest('form')).not.toHaveAttribute('validated');
+    });
+
+    it('sends the submitted values once when the form is edited while hashing', async () => {
+      let finishHash!: (hash: Uint8Array) => void;
+      mockUtils.generate_hash.mockImplementation(() => new Promise((resolve) => { finishHash = resolve; }));
+      render(<User />);
+
+      const emailInput = await screen.findByDisplayValue('john@example.com');
+      fireEvent.change(emailInput, { target: { value: 'jane@example.com' } });
+      fireEvent.change(await screen.findByTestId('password-input'), { target: { value: 'MyPassword123!' } });
+      const submitButton = screen.getByText('save_changes') as HTMLButtonElement;
+      fireEvent.click(submitButton);
+      await waitFor(() => expect(submitButton.disabled).toBe(true));
+
+      fireEvent.change(emailInput, { target: { value: 'other@example.com' } });
+      fireEvent.submit(submitButton.closest('form')!);
+      finishHash(new Uint8Array([1, 2, 3, 4]));
+
+      await waitFor(() => expect(submitButton.disabled).toBe(false));
+      expect(mockUtils.generate_hash).toHaveBeenCalledTimes(1);
+      expect(mockUtils.fetchClient.PUT).toHaveBeenCalledTimes(1);
+      expect(mockUtils.fetchClient.PUT.mock.calls[0][1].body.email).toBe('jane@example.com');
+    });
+
+    it('marks an invalid email address after submitting', async () => {
+      mockUtils.fetchClient.PUT.mockResolvedValue({
+        response: { status: 400 },
+        error: 'Invalid email',
+      });
+      render(<User />);
+
+      const emailInput = await screen.findByDisplayValue('john@example.com');
+      fireEvent.change(emailInput, { target: { value: 'jane' } });
+      fireEvent.change(await screen.findByTestId('password-input'), { target: { value: 'MyPassword123!' } });
+      expect(emailInput).not.toHaveClass('invalid');
+      fireEvent.click(screen.getByText('save_changes'));
+      await waitFor(() => expect(emailInput).toHaveClass('invalid'));
+
+      fireEvent.change(emailInput, { target: { value: 'jane@example.com' } });
+      await waitFor(() => expect(emailInput).not.toHaveClass('invalid'));
     });
 
     it('handles update user error', async () => {

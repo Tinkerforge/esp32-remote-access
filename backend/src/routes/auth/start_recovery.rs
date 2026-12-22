@@ -127,6 +127,10 @@ pub async fn start_recovery(
             else {
                 return Ok(None);
             };
+            // Whoever owns the new address has not proven it yet.
+            if user.email_change_pending() {
+                return Ok(None);
+            }
 
             let token = RecoveryToken {
                 id: token_id,

@@ -113,6 +113,22 @@ pub async fn clean_recovery_tokens(conn: &mut AsyncPgConnection) {
     }
 }
 
+pub const EMAIL_REVERT_LIFETIME_DAYS: i64 = 7;
+
+/// Oldest `created` timestamp of an email revert that is still valid.
+pub(crate) fn email_revert_cutoff() -> chrono::NaiveDateTime {
+    Utc::now().naive_utc() - TimeDelta::days(EMAIL_REVERT_LIFETIME_DAYS)
+}
+
+pub async fn clean_email_reverts(conn: &mut AsyncPgConnection) {
+    use db_connector::schema::email_reverts::dsl::*;
+
+    diesel::delete(email_reverts.filter(created.lt(email_revert_cutoff())))
+        .execute(conn)
+        .await
+        .ok();
+}
+
 pub async fn clean_refresh_tokens(conn: &mut AsyncPgConnection) {
     use db_connector::schema::refresh_tokens::dsl::*;
 
@@ -551,6 +567,34 @@ pub(crate) mod tests {
 
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].id, token1_id);
+    }
+
+    #[actix_web::test]
+    async fn test_clean_email_reverts() {
+        use db_connector::models::email_reverts::EmailRevert;
+        use db_connector::schema::email_reverts::dsl::*;
+
+        let mut conn = cleanup_test_connection(&["email_reverts"]).await;
+        let revert = |age: TimeDelta| EmailRevert {
+            id: uuid::Uuid::new_v4(),
+            user_id: uuid::Uuid::new_v4(),
+            email: "old@test.invalid".to_string(),
+            delivery_email: None,
+            created: Utc::now().naive_utc() - age,
+        };
+        let lifetime = TimeDelta::days(EMAIL_REVERT_LIFETIME_DAYS);
+        let valid = revert(lifetime - TimeDelta::minutes(1));
+        let expired = revert(lifetime + TimeDelta::minutes(1));
+        diesel::insert_into(email_reverts)
+            .values(vec![&valid, &expired])
+            .execute(&mut conn)
+            .await
+            .unwrap();
+
+        clean_email_reverts(&mut conn).await;
+
+        let remaining: Vec<uuid::Uuid> = email_reverts.select(id).load(&mut conn).await.unwrap();
+        assert_eq!(remaining, vec![valid.id]);
     }
 
     #[actix_web::test]

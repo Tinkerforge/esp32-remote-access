@@ -203,6 +203,10 @@ vi.mock('react-bootstrap', () => {
     h('div', { ...props, className: 'card-header' }, ...renderChildren(children));
   Card.Body = ({ children, ...props }: MockComponentProps) =>
     h('div', { ...props, className: 'card-body' }, ...renderChildren(children));
+  Card.Title = ({ children, ...props }: MockComponentProps) =>
+    h('div', { ...props, className: 'card-title' }, ...renderChildren(children));
+  Card.Footer = ({ children, ...props }: MockComponentProps) =>
+    h('div', { ...props, className: 'card-footer' }, ...renderChildren(children));
 
   // `Dropdown` is used both as `<Dropdown>` (a wrapping component) and via
   // its sub-components `Dropdown.Toggle`, `Dropdown.Menu`, `Dropdown.Item`.
