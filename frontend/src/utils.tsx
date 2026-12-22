@@ -518,19 +518,19 @@ function requestFromServiceWorker(request: Omit<Message, "id">, options: Service
 }
 
 const SECRET_CLEANUP_LOCK = "secretCleanup";
-const PENDING_SECRET_CLEANUP_KEY = "pendingSecretCleanup";
+const PENDING_CLEANUP_KEY = "pendingCleanup";
 const SECRET_CLEANUP_ATTEMPTS = 3;
 
 // Deletions that were not confirmed yet. Their keys are not used until a retry succeeds.
-interface PendingSecretCleanup {
+interface PendingCleanup {
     all: boolean,
     legacy: boolean,
     accounts: string[],
 }
 
-function loadPendingSecretCleanup(): PendingSecretCleanup {
+function loadPendingCleanup(): PendingCleanup {
     try {
-        const stored = JSON.parse(localStorage.getItem(PENDING_SECRET_CLEANUP_KEY) ?? "{}") as Partial<PendingSecretCleanup>;
+        const stored = JSON.parse(localStorage.getItem(PENDING_CLEANUP_KEY) ?? "{}") as Partial<PendingCleanup>;
         return {
             all: stored.all === true,
             legacy: stored.legacy === true,
@@ -541,16 +541,16 @@ function loadPendingSecretCleanup(): PendingSecretCleanup {
     }
 }
 
-function storePendingSecretCleanup(pending: PendingSecretCleanup) {
+function storePendingCleanup(pending: PendingCleanup) {
     if (pending.all || pending.legacy || pending.accounts.length > 0) {
-        localStorage.setItem(PENDING_SECRET_CLEANUP_KEY, JSON.stringify(pending));
+        localStorage.setItem(PENDING_CLEANUP_KEY, JSON.stringify(pending));
     } else {
-        localStorage.removeItem(PENDING_SECRET_CLEANUP_KEY);
+        localStorage.removeItem(PENDING_CLEANUP_KEY);
     }
 }
 
 function setSecretCleanupPending(accountId: string | undefined, isPending: boolean) {
-    const pending = loadPendingSecretCleanup();
+    const pending = loadPendingCleanup();
     if (accountId === undefined) {
         pending.legacy = isPending;
     } else {
@@ -559,11 +559,11 @@ function setSecretCleanupPending(accountId: string | undefined, isPending: boole
             pending.accounts.push(accountId);
         }
     }
-    storePendingSecretCleanup(pending);
+    storePendingCleanup(pending);
 }
 
 function isSecretCleanupPending(accountId?: string) {
-    const pending = loadPendingSecretCleanup();
+    const pending = loadPendingCleanup();
     return pending.all || (accountId === undefined ? pending.legacy : pending.accounts.includes(accountId));
 }
 
@@ -592,9 +592,9 @@ async function clearSecretKeyLocked(accountId?: string) {
 
 // Callers must hold SECRET_CLEANUP_LOCK.
 async function clearAllSecretKeysLocked() {
-    storePendingSecretCleanup({...loadPendingSecretCleanup(), all: true});
+    storePendingCleanup({...loadPendingCleanup(), all: true});
     await deleteSecretsInServiceWorker({type: MessageType.ClearAllSecrets, data: null});
-    storePendingSecretCleanup({all: false, legacy: false, accounts: []});
+    storePendingCleanup({all: false, legacy: false, accounts: []});
 }
 
 // Without an account the key from before multi-account support is removed.
@@ -608,12 +608,12 @@ export async function clearAllSecretKeysFromServiceWorker(): Promise<void> {
 }
 
 export async function retryPendingSecretCleanup() {
-    if (!localStorage.getItem(PENDING_SECRET_CLEANUP_KEY)) {
+    if (!localStorage.getItem(PENDING_CLEANUP_KEY)) {
         return;
     }
     try {
         await navigator.locks.request(SECRET_CLEANUP_LOCK, async () => {
-            const pending = loadPendingSecretCleanup();
+            const pending = loadPendingCleanup();
             if (pending.all) {
                 await clearAllSecretKeysLocked();
                 return;
@@ -634,7 +634,7 @@ export async function retryPendingSecretCleanup() {
 // so a write that was started before can not restore a deleted key.
 export async function reserveSecretKeyStorage(accountId: string): Promise<string> {
     return await navigator.locks.request(SECRET_CLEANUP_LOCK, async () => {
-        const pending = loadPendingSecretCleanup();
+        const pending = loadPendingCleanup();
         if (pending.all) {
             await clearAllSecretKeysLocked();
         } else if (pending.accounts.includes(accountId)) {

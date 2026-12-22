@@ -238,14 +238,14 @@ describe('utils', () => {
       await utils.clearSecretKeyFromServiceWorker('account-1');
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearSecret, id: expect.any(String), account_id: 'account-1', data: null });
       expect(navigator.locks.request).toHaveBeenCalledWith('secretCleanup', expect.any(Function));
-      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+      expect(window.localStorage.getItem('pendingCleanup')).toBeNull();
     });
 
     it('clears all secrets once the service worker confirms it', async () => {
       const postMessage = serviceWorkerWithSecret(null);
       await utils.clearAllSecretKeysFromServiceWorker();
       expect(postMessage).toHaveBeenCalledWith({ type: MessageType.ClearAllSecrets, id: expect.any(String), data: null });
-      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+      expect(window.localStorage.getItem('pendingCleanup')).toBeNull();
     });
 
     it('keeps a failed deletion pending and does not return its secret', async () => {
@@ -267,7 +267,7 @@ describe('utils', () => {
 
       failing = false;
       await utils.retryPendingSecretCleanup();
-      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+      expect(window.localStorage.getItem('pendingCleanup')).toBeNull();
       expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBe('account-1-key');
     });
 
@@ -281,7 +281,7 @@ describe('utils', () => {
       await vi.advanceTimersByTimeAsync(3 * 5000);
       await result;
       vi.useRealTimers();
-      expect(JSON.parse(window.localStorage.getItem('pendingSecretCleanup')!)).toMatchObject({ all: true });
+      expect(JSON.parse(window.localStorage.getItem('pendingCleanup')!)).toMatchObject({ all: true });
       expect(await utils.getSecretKeyFromServiceWorker('account-1')).toBeNull();
     });
 
@@ -301,18 +301,18 @@ describe('utils', () => {
     });
 
     it('finishes a pending deletion before reserving the secret of the account', async () => {
-      window.localStorage.setItem('pendingSecretCleanup', JSON.stringify({ all: false, legacy: false, accounts: ['account-1'] }));
+      window.localStorage.setItem('pendingCleanup', JSON.stringify({ all: false, legacy: false, accounts: ['account-1'] }));
       const postMessage = serviceWorkerWithSecret(null);
 
       await utils.reserveSecretKeyStorage('account-1');
       const types = postMessage.mock.calls.map(([msg]) => msg.type);
       expect(types).toEqual([MessageType.ClearSecret, MessageType.ReserveSecret]);
-      expect(window.localStorage.getItem('pendingSecretCleanup')).toBeNull();
+      expect(window.localStorage.getItem('pendingCleanup')).toBeNull();
     });
 
     it('does not reserve while an earlier deletion still fails', async () => {
       silenceConsole();
-      window.localStorage.setItem('pendingSecretCleanup', JSON.stringify({ all: true, legacy: false, accounts: [] }));
+      window.localStorage.setItem('pendingCleanup', JSON.stringify({ all: true, legacy: false, accounts: [] }));
       const postMessage = vi.fn((msg: Message) => {
         triggerSWMessage({ type: msg.type, id: msg.id, data: 'error: broken' });
       });
