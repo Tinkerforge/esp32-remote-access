@@ -2092,8 +2092,29 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Invalid metadata or the recipient has no access to the charger */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Invalid charger credentials */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The recipient has no confirmed email address */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The charge log is larger than 20 MiB */
+            413: {
                 headers: {
                     [name: string]: unknown;
                 };

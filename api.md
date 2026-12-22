@@ -224,6 +224,15 @@ management tunnel; see [packet.rs](backend/src/udp_server/packet.rs) and
 [multiplex.rs](backend/src/udp_server/multiplex.rs) for the binary protocol.
 Those logs are processed by the backend for email delivery.
 
+The same checks apply to both paths. The recipient must have access to the
+device, otherwise the request fails with 400. The mail goes to the confirmed
+address, which is the previous one while an email change is pending. Without a
+confirmed address the request fails with 403. `filename` must end in `.pdf` or
+`.csv`, and `filename` and `display_name` are limited to 128 bytes each. The
+file is limited to 20 MiB, a larger one fails with 413. Inside the tunnel, a
+missing recipient or address is reported as NACK `Unauthorized`, and invalid
+names or a file that is too large as `InternalError`.
+
 ## Grouping routes
 
 All require an access JWT; updates verify ownership of the grouping. Adding a

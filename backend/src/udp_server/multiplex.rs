@@ -18,7 +18,6 @@
  */
 
 use std::{
-    io::{BufWriter, Write},
     net::SocketAddr,
     sync::{atomic::AtomicUsize, Arc},
     time::Duration,
@@ -39,7 +38,10 @@ use rand_core::TryRng;
 use crate::{
     firmware::supports_ipv6_tunnel,
     rate_limit::GlobalSearchRateLimiter,
-    routes::{charger::user_is_allowed, send_chargelog_to_user::send_charge_log_to_user},
+    routes::{
+        charger::user_is_allowed,
+        send_chargelog_to_user::{send_charge_log_to_user, MAX_CHARGE_LOG_SIZE},
+    },
     udp_server::packet::{
         extract_management_packet_header, AckPacket, ChargeLogSendMetadata,
         ChargeLogSendMetadataPacket, ManagementPacket, NackPacket, NackReason, PacketType,
@@ -425,6 +427,7 @@ async fn wait_for_charge_log_metadata(
 
 async fn receive_charge_log(
     tunn_sock: &Arc<Mutex<ManagementSocket<'_>>>,
+    max_size: usize,
 ) -> anyhow::Result<Vec<u8>> {
     let tcp_receiver = ManagementSocketTCPReceiver::new(tunn_sock.clone()).await;
     let ack_packet = ManagementPacket::AckPacket(AckPacket::new());
@@ -434,21 +437,20 @@ async fn receive_charge_log(
     }
 
     let result = async {
-        let mut buf = BufWriter::new(Vec::with_capacity(10 * 1024 * 1024));
+        let mut buf = Vec::new();
         loop {
             let handle_tcp_fut = tcp_receiver.handle_tcp_recv();
             tokio::select! {
                 res = handle_tcp_fut => {
                     match res {
                         TCPRecvResult::Ok(data) => {
-                            buf.write_all(&data)
-                                .map_err(|e| anyhow::Error::msg(format!("Error writing to charge log buffer: {}", e)))?;
+                            if buf.len() + data.len() > max_size {
+                                return Err(anyhow::Error::new(crate::error::Error::InvalidPayload)
+                                    .context(format!("Charge log is larger than {max_size} bytes")));
+                            }
+                            buf.extend_from_slice(&data);
                         },
-                        TCPRecvResult::Finished => {
-                            buf.flush()
-                                .map_err(|e| anyhow::Error::msg(format!("Error flushing charge log buffer: {}", e)))?;
-                            break;
-                        }
+                        TCPRecvResult::Finished => break,
                         TCPRecvResult::Err(e) => {
                             return Err(anyhow::Error::msg(format!("Error receiving from TCP socket: {}", e)));
                         }
@@ -460,7 +462,7 @@ async fn receive_charge_log(
             }
         }
 
-        Ok(buf.into_inner().unwrap())
+        Ok(buf)
     }
     .await;
 
@@ -472,12 +474,22 @@ async fn receive_charge_log(
     result
 }
 
+fn charge_log_nack_reason(err: &anyhow::Error) -> NackReason {
+    use crate::error::Error;
+
+    match err.downcast_ref() {
+        Some(Error::UserDoesNotExist | Error::NotVerified) => NackReason::Unauthorized,
+        Some(_) => NackReason::InternalError,
+        None => NackReason::Timeout,
+    }
+}
+
 async fn handle_charge_log<'a>(
     meta_data: ChargeLogSendMetadata,
     tunn_sock: Arc<Mutex<ManagementSocket<'a>>>,
     app_state: web::Data<AppState>,
 ) -> anyhow::Result<()> {
-    let charge_log = receive_charge_log(&tunn_sock).await?;
+    let charge_log = receive_charge_log(&tunn_sock, MAX_CHARGE_LOG_SIZE).await?;
 
     // Send the charge log to the user
     let device_uuid = {
@@ -788,7 +800,7 @@ pub async fn run_server(
                                 );
                                 let mut tunn_sock = tunn_sock.lock().await;
                                 let nack_packet = ManagementPacket::NackPacket(NackPacket::new(
-                                    NackReason::Timeout,
+                                    charge_log_nack_reason(&e),
                                 ));
                                 tunn_sock.send_packet(nack_packet);
                             }
@@ -960,7 +972,7 @@ mod tests {
             let server = self.server.clone();
             let transfer = tokio::spawn(async move {
                 wait_for_charge_log_metadata(&server).await?;
-                receive_charge_log(&server).await
+                receive_charge_log(&server, TEST_CHARGE_LOG_SIZE).await
             });
             self.pump().await;
             assert!(
@@ -1000,6 +1012,7 @@ mod tests {
                 tcp::SocketBuffer::new(vec![0; 65535]),
                 tcp::SocketBuffer::new(vec![0; 65535]),
             );
+            socket.set_nagle_enabled(false);
             self.port += 1;
             socket
                 .connect(
@@ -1081,6 +1094,8 @@ mod tests {
         peer.successful_retry().await;
     }
 
+    const TEST_CHARGE_LOG_SIZE: usize = 1024;
+
     #[derive(Clone, Copy)]
     enum ChargeLogTimeout {
         Metadata,
@@ -1088,6 +1103,31 @@ mod tests {
         FirstData,
         MidTransfer,
         TcpFin,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_charge_log_is_rejected_and_allows_retry() {
+        let mut peer = ChargeLogPeer::new().await;
+        let transfer = peer.request().await;
+        peer.metadata().await;
+        peer.connect().await;
+        peer.send(&[0; TEST_CHARGE_LOG_SIZE]).await;
+        assert!(!transfer.is_finished(), "maximum size was rejected");
+
+        peer.sockets
+            .get_mut::<smoltcp::socket::tcp::Socket>(peer.tcp.unwrap())
+            .send_slice(&[0])
+            .unwrap();
+        peer.pump().await;
+        assert!(transfer.is_finished(), "oversized transfer was not ended");
+        let err = transfer.await.unwrap().unwrap_err();
+        assert_eq!(
+            charge_log_nack_reason(&err) as u8,
+            NackReason::InternalError as u8
+        );
+        assert!(peer.server.lock().await.get_tcp_socket().is_none());
+
+        peer.successful_retry().await;
     }
 
     async fn charge_log_timeout_allows_retry(stage: ChargeLogTimeout) {
@@ -1189,7 +1229,7 @@ mod tests {
         let server = peer.server.clone();
         let second = tokio::spawn(async move {
             wait_for_charge_log_metadata(&server).await?;
-            receive_charge_log(&server).await
+            receive_charge_log(&server, TEST_CHARGE_LOG_SIZE).await
         });
         peer.pump().await;
         assert!(second.is_finished(), "second request was not rejected");
@@ -1230,6 +1270,20 @@ mod tests {
         transport[0] = 4;
         assert!(!is_handshake_initiation(&transport));
         assert!(!is_handshake_initiation(&[]));
+    }
+
+    #[test]
+    fn charge_log_errors_map_to_nack_reasons() {
+        use crate::error::Error;
+
+        for (err, reason) in [
+            (Error::UserDoesNotExist.into(), NackReason::Unauthorized),
+            (Error::NotVerified.into(), NackReason::Unauthorized),
+            (Error::InternalError.into(), NackReason::InternalError),
+            (anyhow::anyhow!("tcp timeout"), NackReason::Timeout),
+        ] {
+            assert_eq!(charge_log_nack_reason(&err) as u8, reason as u8);
+        }
     }
 
     #[actix_web::test]
