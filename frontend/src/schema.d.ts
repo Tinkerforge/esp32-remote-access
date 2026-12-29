@@ -263,7 +263,8 @@ export interface paths {
          * Return the pre-shared authorization token string configured via the
          *     `OPTIONAL_SERVICE_AUTH_TOKEN` environment variable. Intended for service
          *     integrations that need a long-lived charger authorization token without
-         *     going through the regular user login flow.
+         *     going through the regular user login flow. The token is public, because
+         *     devices request it before they have any credentials.
          */
         get: operations["service_token"];
         put?: never;
@@ -1143,6 +1144,13 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     allow_user: {
@@ -1554,6 +1562,13 @@ export interface operations {
                 content: {
                     "text/plain": string;
                 };
+            };
+            /** @description Too many requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description OPTIONAL_SERVICE_AUTH_TOKEN env var is missing */
             500: {

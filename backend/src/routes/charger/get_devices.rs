@@ -691,6 +691,7 @@ mod tests {
             };
             let req = test::TestRequest::put()
                 .uri(path)
+                .insert_header(("X-Forwarded-For", "123.123.123.3"))
                 .cookie(Cookie::new("access_token", user.get_access_token()))
                 .set_json(body)
                 .to_request();

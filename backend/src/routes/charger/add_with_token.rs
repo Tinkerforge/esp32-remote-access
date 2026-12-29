@@ -1,10 +1,11 @@
-use actix_web::{put, web, HttpResponse, Responder};
+use actix_web::{put, web, HttpRequest, HttpResponse, Responder};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::{Validate, ValidationError};
 
 use crate::{
+    rate_limit::IPRateLimiter,
     routes::charger::add::{
         register_charger, validate_charger_id as validate_charger_id_inner, AddChargerSchema,
         ChargerSchema,
@@ -65,7 +66,8 @@ fn validate_charger_id(id: &str) -> Result<(), ValidationError> {
     responses(
         (status = 200, description = "Charger was added successfully", body = AddChargerResponseSchema),
         (status = 401, description = "The authorization token is invalid"),
-        (status = 400, description = "The request contains invalid data")
+        (status = 400, description = "The request contains invalid data"),
+        (status = 429, description = "Too many requests")
     )
 )]
 #[put("/add_with_token")]
@@ -73,7 +75,11 @@ pub async fn add_with_token(
     state: web::Data<AppState>,
     bridge_state: web::Data<BridgeState<'_>>,
     body: actix_web_validator::Json<AddChargerWithTokenSchema>,
+    rate_limiter: web::Data<IPRateLimiter>,
+    req: HttpRequest,
 ) -> actix_web::Result<impl Responder> {
+    rate_limiter.check(&req)?;
+
     let user_id = parse_uuid(&body.user_id)?;
 
     {
@@ -152,6 +158,7 @@ mod tests {
 
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(device)
             .to_request();
 
@@ -203,6 +210,7 @@ mod tests {
 
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(device)
             .to_request();
 
@@ -233,6 +241,7 @@ mod tests {
             let keys = generate_random_keys();
             let req = test::TestRequest::put()
                 .uri("/add_with_token")
+                .insert_header(("X-Forwarded-For", "123.123.123.3"))
                 .set_json(AddChargerWithTokenSchema {
                     user_id: user_id.to_string(),
                     token: auth_token.token.clone(),
@@ -250,6 +259,31 @@ mod tests {
                 .to_request();
             let resp = test::call_service(&app, req).await;
             assert_eq!(resp.status(), 400);
+        }
+    }
+
+    #[actix_web::test]
+    async fn requests_are_limited_before_the_token_is_checked() {
+        let app = App::new().configure(configure).service(add_with_token);
+        let app = test::init_service(app).await;
+        let keys = generate_random_keys();
+        let body = serde_json::json!({
+            "token": "unknown", "user_id": uuid::Uuid::new_v4().to_string(),
+            "charger": {
+                "uid": "abc", "charger_pub": keys[0].charger_public,
+                "wg_charger_ip": "0.0.0.0/0", "wg_server_ip": "0.0.0.0/0", "psk": generate_random_psk(),
+            },
+            "keys": keys, "name": "", "note": "",
+        });
+
+        for n in 0..6 {
+            let req = test::TestRequest::put()
+                .uri("/add_with_token")
+                .insert_header(("X-Forwarded-For", "123.123.123.3"))
+                .set_json(&body)
+                .to_request();
+            let expected = if n < 5 { 401 } else { 429 };
+            assert_eq!(test::call_service(&app, req).await.status(), expected);
         }
     }
 
@@ -289,6 +323,7 @@ mod tests {
 
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(device)
             .to_request();
 
@@ -342,6 +377,7 @@ mod tests {
         // First use succeeds
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(base_schema(auth_token.token.clone()))
             .to_request();
         let resp = test::call_service(&app, req).await;
@@ -350,6 +386,7 @@ mod tests {
         // Second use fails with already used message
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(base_schema(auth_token.token.clone()))
             .to_request();
         let resp = test::call_service(&app, req).await;
@@ -392,6 +429,7 @@ mod tests {
         let keys = generate_random_keys();
         let req = test::TestRequest::put()
             .uri("/add_with_token")
+            .insert_header(("X-Forwarded-For", "123.123.123.3"))
             .set_json(AddChargerWithTokenSchema {
                 user_id: user_id.to_string(),
                 token: auth_token.token,

@@ -53,6 +53,9 @@ const ZBASE32_ALPHABET: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
 // Must stay in sync with `ZBASE32_UID_THRESHOLD` in the frontend.
 const ZBASE32_UID_THRESHOLD: u32 = 257_899;
 
+/// A u32 has at most 7 characters in z-base-32 and 6 in base58.
+const MAX_UID_LENGTH: usize = 7;
+
 /// Decode a z-base-32 string to a u32. Returns `None` if any character is
 /// outside the z-base-32 alphabet or if the value overflows u32.
 fn zbase32_decode(input: &str) -> Option<u32> {
@@ -196,6 +199,11 @@ fn validate_wg_key(key: &str) -> Result<(), ValidationError> {
 }
 
 pub(crate) fn validate_charger_id(id: &str) -> Result<(), ValidationError> {
+    // Decoding base58 takes quadratic time.
+    if id.len() > MAX_UID_LENGTH {
+        return Err(ValidationError::new("Data has wrong length"));
+    }
+
     // Mirror `decode_charger_uid`: any UID above the z-base-32 threshold
     // (including the encoded form itself) is accepted in z-base-32 form.
     // Otherwise it must be a valid Flickr-base58 encoding that fits in
@@ -1255,6 +1263,19 @@ pub(crate) mod tests {
         assert_eq!(decode_charger_uid("l"), None);
         // Mixed invalid characters are caught even mid-string.
         assert_eq!(decode_charger_uid("by0"), None);
+    }
+
+    #[test]
+    fn validate_charger_id_rejects_long_uids_before_decoding() {
+        for uid in [1, 57, ZBASE32_UID_THRESHOLD as i32, 300_000, i32::MAX] {
+            assert!(validate_charger_id(&encode_charger_uid(uid)).is_ok());
+        }
+        assert!(validate_charger_id(&zbase32_encode(u32::MAX)).is_ok());
+
+        // Leading zeros are valid in z-base-32, so only the length is wrong.
+        let padded = format!("{:y>8}", zbase32_encode(300_000));
+        assert_eq!(decode_charger_uid(&padded), Some(300_000));
+        assert!(validate_charger_id(&padded).is_err());
     }
 
     #[test]

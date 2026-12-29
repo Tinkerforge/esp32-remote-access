@@ -120,9 +120,17 @@ validation updates `last_used_at`; a single-use token remains in the database
 but is rejected after it has been used. Validation happens before registration
 finishes, so a later registration error can still leave it marked used.
 
+### Service token
+
 `GET /api/auth/service_token` returns `OPTIONAL_SERVICE_AUTH_TOKEN` verbatim
-without user authentication. It does not construct, validate or encrypt that
-string; an unset or empty value returns HTTP 500.
+without user authentication. An unset or empty value returns HTTP 500. The value
+is the Base64 encoding of a 64-byte Ed25519 signature followed by a Base58 token
+in the format above. Devices check the signature, the server does not.
+
+The token is public. The signature protects devices from a foreign token, but
+everyone can read the token and add devices to its account. Use a dedicated
+account that owns nothing else. Requests are only [limited](api.md#rate-limits)
+per source IP.
 
 Implementation: [Tokens.tsx](frontend/src/pages/Tokens.tsx),
 [create_authorization_token.rs](backend/src/routes/user/create_authorization_token.rs),

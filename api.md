@@ -68,7 +68,7 @@ These routes do not require an access JWT.
 | GET | `/auth/start_recovery?email=...` | Email a recovery link. Unknown accounts, accounts with a pending email change and accounts that reached the mail limit also return 200, but get no link |
 | POST | `/auth/recovery` | Consume `recovery_key` and replace login/encrypted-secret fields; `reused_secret` controls device-key invalidation. Deletes all refresh sessions and other recovery links of the account |
 | POST | `/auth/revert_email` | Undo an email change with the `{token}` that was sent to the previous address. Deletes all refresh sessions, recovery links and verification rows of the account. Already issued access JWTs stay valid until they expire |
-| GET | `/auth/service_token` | Return `OPTIONAL_SERVICE_AUTH_TOKEN` verbatim, without authentication; unset/empty returns 500 |
+| GET | `/auth/service_token` | Return `OPTIONAL_SERVICE_AUTH_TOKEN` verbatim, without authentication; unset/empty returns 500. The token is public, see [service token](data_type_definitions.md#service-token) |
 
 Email-related requests can send `X-Lang`, for example `de` or `en`.
 
@@ -277,7 +277,8 @@ In normal builds, the shared login limiter allows 5 requests/second with burst
 verification resend. The device HTTP limiter allows 5 requests/minute with burst
 25 per `(device identifier, source IP)` for its guarded routes, including
 management, user authorization, self-unregistration and charge-log upload.
-`/check_expiration` uses 5 requests/second with burst 25 per source IP.
+`/check_expiration`, `/auth/service_token` and `/add_with_token` share 5
+requests/second with burst 25 per source IP.
 `/auth/register` allows one request every 10 minutes with burst 10 per source IP,
 and 2/minute with burst 100 for all clients together. These are limits on the
 handlers that explicitly check a limiter, not a global middleware limit on every

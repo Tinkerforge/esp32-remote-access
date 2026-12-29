@@ -328,6 +328,7 @@ listed in the service's ``environment`` section into the container.
    * - ``OPTIONAL_SERVICE_AUTH_TOKEN``
      - Optional string returned verbatim by the public
        ``GET /api/auth/service_token`` endpoint. Unset/empty returns HTTP 500.
+       Not a secret, use the token of an account that owns nothing else.
 
 Production and staging
 ----------------------
