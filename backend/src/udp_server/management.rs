@@ -46,13 +46,13 @@ pub(crate) async fn reconnect_lost_clients(
     let Some(socket) = socket else { return };
     let clients = state.lost_connections.lock().await.remove(&charger_id);
     if let Some(clients) = clients {
-        for (conn_no, mut session) in clients {
+        for (conn_no, client) in clients {
             state.undiscovered_clients.lock().await.insert(
                 RemoteConnMeta {
                     charger_id,
                     conn_no,
                 },
-                session.clone(),
+                client.clone(),
             );
             crate::ws_udp_bridge::open_connection(
                 conn_no,
@@ -62,9 +62,7 @@ pub(crate) async fn reconnect_lost_clients(
             )
             .await
             .ok();
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(2), session.text("reconnect"))
-                    .await;
+            client.request_reconnect();
         }
     }
 }
@@ -110,16 +108,16 @@ pub(crate) async fn reconnect_user_sessions(
         let mut clients = state.web_client_map.lock().await;
         addresses
             .into_iter()
-            .filter_map(|(addr, conn_no)| clients.remove(&addr).map(|session| (conn_no, session)))
+            .filter_map(|(addr, conn_no)| clients.remove(&addr).map(|client| (conn_no, client)))
             .collect::<Vec<_>>()
     };
     // A second restart can arrive while a browser is still waiting for port
     // discovery. Those clients also need a fresh tunnel once the device is up.
     {
         let mut clients = state.undiscovered_clients.lock().await;
-        clients.retain(|meta, session| {
+        clients.retain(|meta, client| {
             if meta.charger_id == charger_id {
-                sessions.push((meta.conn_no, session.clone()));
+                sessions.push((meta.conn_no, client.clone()));
                 false
             } else {
                 true
@@ -331,10 +329,14 @@ mod tests {
     use std::sync::Arc;
 
     use actix_web::web;
-    use futures_util::lock::Mutex;
+    use futures_util::{lock::Mutex, FutureExt};
 
     use super::super::socket::ManagementSocket;
     use super::*;
+    use crate::{
+        tests::browser_session,
+        ws_udp_bridge::{WebClientQueue, WebClientReceiver},
+    };
 
     /// Drain the captured plaintext packets from a packet-capture sink.
     fn take_captured(capture: &std::sync::Mutex<Vec<Vec<u8>>>) -> Vec<Vec<u8>> {
@@ -436,22 +438,38 @@ mod tests {
         web::Data::new(bridge_state)
     }
 
-    fn browser_session() -> (actix_ws::Session, actix_web::HttpResponse) {
-        use actix_web::FromRequest;
-        use futures_util::FutureExt;
-        let (request, mut payload) = actix_web::test::TestRequest::get()
-            .insert_header(("Upgrade", "websocket"))
-            .insert_header(("Connection", "upgrade"))
-            .insert_header(("Sec-WebSocket-Version", "13"))
-            .insert_header(("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="))
-            .to_http_parts();
-        let payload = web::Payload::from_request(&request, &mut payload)
-            .now_or_never()
-            .unwrap()
-            .unwrap();
-        let (response, session, _) = actix_ws::handle(&request, payload).unwrap();
-        (session, response)
+    struct Browser {
+        queue: WebClientQueue,
+        receiver: WebClientReceiver,
+        session: actix_ws::Session,
+        response: actix_web::HttpResponse,
     }
+
+    impl Browser {
+        fn new() -> Self {
+            let (queue, receiver) = WebClientQueue::new();
+            let (session, _, response) = browser_session(b"");
+            Self {
+                queue,
+                receiver,
+                session,
+                response,
+            }
+        }
+
+        /// Forwards everything that is queued and closes the connection.
+        async fn into_frames(self) -> web::Bytes {
+            let forwarded = self.receiver.forward(self.session.clone()).now_or_never();
+            assert!(forwarded.is_none(), "forwarding ended early");
+            self.session.close(None).await.unwrap();
+            actix_web::body::to_bytes(self.response.into_body())
+                .await
+                .unwrap()
+        }
+    }
+
+    const RECONNECT_AND_CLOSE: &[u8] = b"\x81\x09reconnect\x88\x00";
+    const ONLY_CLOSE: &[u8] = b"\x88\x00";
 
     #[actix_web::test]
     async fn reconnect_rebuilds_active_and_pending_browsers_when_tunnel_already_exists() {
@@ -459,9 +477,9 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let other_id = uuid::Uuid::new_v4();
         let capture = install_capturing_socket(&state, id).await;
-        let (active, active_response) = browser_session();
-        let (pending, pending_response) = browser_session();
-        let (mut other, _other_response) = browser_session();
+        let active = Browser::new();
+        let pending = Browser::new();
+        let other = Browser::new();
         let address = "127.0.0.1:51821".parse().unwrap();
         let meta = RemoteConnMeta {
             charger_id: id,
@@ -476,13 +494,13 @@ mod tests {
             .web_client_map
             .lock()
             .await
-            .insert(address, active.clone());
+            .insert(address, active.queue.clone());
         state.undiscovered_clients.lock().await.insert(
             RemoteConnMeta {
                 charger_id: id,
                 conn_no: 2,
             },
-            pending.clone(),
+            pending.queue.clone(),
         );
         let other_meta = RemoteConnMeta {
             charger_id: other_id,
@@ -492,7 +510,7 @@ mod tests {
             .undiscovered_clients
             .lock()
             .await
-            .insert(other_meta.clone(), other.clone());
+            .insert(other_meta.clone(), other.queue.clone());
         let command = ManagementResponseV2 {
             charger_id: id.as_u128(),
             connection_no: 2,
@@ -510,7 +528,7 @@ mod tests {
 
         reconnect_user_sessions(&state, id).await;
 
-        assert!(other.ping(b"").await.is_ok());
+        assert_eq!(other.into_frames().await, ONLY_CLOSE);
         assert!(!state
             .device_remote_conn_map
             .lock()
@@ -524,20 +542,8 @@ mod tests {
         assert!(discovery.contains_key(&other_command));
         // Browsers receive an explicit reset request. CLI relay clients can
         // ignore the text message and keep using their reopened route.
-        active.close(None).await.unwrap();
-        pending.close(None).await.unwrap();
-        state
-            .undiscovered_clients
-            .lock()
-            .await
-            .retain(|meta, _| meta.charger_id != id);
-        for response in [active_response, pending_response] {
-            assert_eq!(
-                actix_web::body::to_bytes(response.into_body())
-                    .await
-                    .unwrap(),
-                &b"\x81\x09reconnect\x88\x00"[..]
-            );
+        for browser in [active, pending] {
+            assert_eq!(browser.into_frames().await, RECONNECT_AND_CLOSE);
         }
         assert_eq!(take_captured(&capture).len(), 2);
     }
@@ -546,25 +552,25 @@ mod tests {
     async fn reconnect_waits_for_tunnel_and_preserves_browsers_across_repeated_identification() {
         let state = bridge_state_without_db();
         let id = uuid::Uuid::new_v4();
-        let (mut first, first_response) = browser_session();
-        let (second, second_response) = browser_session();
-        let (mut unrelated, _unrelated_response) = browser_session();
+        let mut first = Browser::new();
+        let second = Browser::new();
+        let unrelated = Browser::new();
         let other_id = uuid::Uuid::new_v4();
         state
             .lost_connections
             .lock()
             .await
-            .insert(other_id, vec![(1, unrelated.clone())]);
+            .insert(other_id, vec![(1, unrelated.queue.clone())]);
         state.undiscovered_clients.lock().await.insert(
             RemoteConnMeta {
                 charger_id: id,
                 conn_no: 1,
             },
-            first.clone(),
+            first.queue.clone(),
         );
         reconnect_user_sessions(&state, id).await;
         assert!(
-            first.ping(b"").await.is_ok(),
+            first.receiver.is_idle(),
             "browser woke before a tunnel existed"
         );
         state.undiscovered_clients.lock().await.insert(
@@ -572,7 +578,7 @@ mod tests {
                 charger_id: id,
                 conn_no: 2,
             },
-            second.clone(),
+            second.queue.clone(),
         );
         reconnect_user_sessions(&state, id).await;
         assert_eq!(state.lost_connections.lock().await[&id].len(), 2);
@@ -580,20 +586,10 @@ mod tests {
         // This is also called by the UDP path after publishing a new tunnel.
         install_capturing_socket(&state, id).await;
         reconnect_lost_clients(&state, id).await;
-        first.close(None).await.unwrap();
-        second.close(None).await.unwrap();
-        state
-            .undiscovered_clients
-            .lock()
-            .await
-            .retain(|meta, _| meta.charger_id != id);
-        for response in [first_response, second_response] {
-            let frames = actix_web::body::to_bytes(response.into_body())
-                .await
-                .unwrap();
-            assert!(frames.windows(9).any(|message| message == b"reconnect"));
+        for browser in [first, second] {
+            assert_eq!(browser.into_frames().await, RECONNECT_AND_CLOSE);
         }
-        assert!(unrelated.ping(b"").await.is_ok());
+        assert_eq!(unrelated.into_frames().await, ONLY_CLOSE);
         assert!(!state.lost_connections.lock().await.contains_key(&id));
         assert!(state.lost_connections.lock().await.contains_key(&other_id));
     }
@@ -617,14 +613,22 @@ mod tests {
             hasher: Default::default(),
             mail_queue: Default::default(),
         });
-        let (session, _response) = browser_session();
-        let (mut other, _other_response) = browser_session();
-        let client = WebClient::new(key, id, app.clone(), state.clone(), 1, session.clone()).await;
-        state
-            .lost_connections
-            .lock()
-            .await
-            .insert(id, vec![(1, session), (2, other.clone())]);
+        let browser = Browser::new();
+        let mut other = Browser::new();
+        let client = WebClient::new(
+            key,
+            id,
+            app.clone(),
+            state.clone(),
+            1,
+            browser.session.clone(),
+            browser.queue.clone(),
+        )
+        .await;
+        state.lost_connections.lock().await.insert(
+            id,
+            vec![(1, browser.queue.clone()), (2, other.queue.clone())],
+        );
         let command = ManagementResponseV2 {
             charger_id: id.as_u128(),
             connection_no: 1,
@@ -656,7 +660,7 @@ mod tests {
         assert!(!app.keys_in_use.lock().await.contains(&key));
         assert_eq!(state.lost_connections.lock().await[&id].len(), 1);
         assert_eq!(state.lost_connections.lock().await[&id][0].0, 2);
-        assert!(other.ping(b"").await.is_ok());
+        assert!(other.receiver.is_idle());
         let discovery = state.port_discovery.lock().await;
         assert!(!discovery.contains_key(&command));
         assert!(discovery.contains_key(&other_command));

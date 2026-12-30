@@ -186,6 +186,10 @@ Both WebSocket handlers send ping frames every 5 seconds and close the
 connection after 15 seconds without a ping/pong heartbeat. Protocol clients must
 handle ping/pong frames; browser WebSocket implementations do this themselves.
 
+The relay queues up to 64 packets per client and drops further ones while the
+queue is full. WireGuard tolerates this loss. A relay client that accepts no
+frame for 15 seconds is disconnected.
+
 ### Management V2
 
 The JSON envelope is externally tagged by data version:

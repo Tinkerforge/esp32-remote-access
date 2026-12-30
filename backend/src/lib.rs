@@ -25,7 +25,6 @@ use std::{
 };
 use tokio::net::UdpSocket;
 
-use actix_ws::Session;
 pub use boringtun::*;
 use chrono::{TimeDelta, Utc};
 use db_connector::Pool;
@@ -39,6 +38,7 @@ use serde::{ser::SerializeStruct, Serialize};
 use udp_server::{
     management::RemoteConnMeta, packet::ManagementResponseV2, socket::ManagementSocket,
 };
+use ws_udp_bridge::WebClientQueue;
 
 pub mod branding;
 pub mod error;
@@ -72,15 +72,15 @@ impl Serialize for DiscoveryCharger {
 
 pub struct BridgeState<'a> {
     pub pool: Pool,
-    pub web_client_map: Mutex<HashMap<SocketAddr, Session>>,
-    pub undiscovered_clients: Mutex<HashMap<RemoteConnMeta, Session>>,
+    pub web_client_map: Mutex<HashMap<SocketAddr, WebClientQueue>>,
+    pub undiscovered_clients: Mutex<HashMap<RemoteConnMeta, WebClientQueue>>,
     pub device_management_map: Arc<Mutex<HashMap<SocketAddr, Arc<Mutex<ManagementSocket<'a>>>>>>,
     pub device_management_map_with_id:
         Arc<Mutex<HashMap<uuid::Uuid, Arc<Mutex<ManagementSocket<'a>>>>>>,
     pub port_discovery: Arc<Mutex<HashMap<ManagementResponseV2, Instant>>>,
     pub device_remote_conn_map: Mutex<HashMap<RemoteConnMeta, SocketAddr>>,
     pub undiscovered_devices: Arc<Mutex<HashMap<IpNetwork, HashSet<DiscoveryCharger>>>>,
-    pub lost_connections: Mutex<HashMap<uuid::Uuid, Vec<(i32, Session)>>>,
+    pub lost_connections: Mutex<HashMap<uuid::Uuid, Vec<(i32, WebClientQueue)>>>,
     pub socket: Arc<UdpSocket>,
     pub state_update_clients: routes::charger::get_devices::StateUpdateClients,
     pub device_ratelimiter: Arc<crate::rate_limit::ChargerRateLimiter>,
@@ -428,6 +428,36 @@ pub(crate) mod tests {
         };
 
         web::Data::new(state)
+    }
+
+    /// A WebSocket whose client sent `incoming` and stays connected. The
+    /// client reads by polling the response body.
+    pub fn browser_session(
+        incoming: &'static [u8],
+    ) -> (
+        actix_ws::Session,
+        actix_ws::MessageStream,
+        actix_web::HttpResponse,
+    ) {
+        use actix_web::{dev::Payload, FromRequest};
+        use futures_util::{stream, FutureExt, StreamExt};
+
+        let request = test::TestRequest::get()
+            .insert_header(("Upgrade", "websocket"))
+            .insert_header(("Connection", "upgrade"))
+            .insert_header(("Sec-WebSocket-Version", "13"))
+            .insert_header(("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="))
+            .to_http_request();
+        let incoming = stream::iter([Ok(web::Bytes::from_static(incoming))]);
+        let mut payload: Payload = Payload::Stream {
+            payload: Box::pin(incoming.chain(stream::pending())),
+        };
+        let payload = web::Payload::from_request(&request, &mut payload)
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let (response, session, stream) = actix_ws::handle(&request, payload).unwrap();
+        (session, stream, response)
     }
 
     pub async fn mark_keys_as_in_use(state: &web::Data<AppState>, key_ids: Vec<uuid::Uuid>) {

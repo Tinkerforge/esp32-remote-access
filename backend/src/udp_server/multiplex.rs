@@ -533,15 +533,8 @@ pub async fn run_server(
                     return;
                 }
 
-                // A slow browser must not hold the global map or retain a
-                // packet task indefinitely.
-                let client = bridge_state.web_client_map.lock().await.get(&addr).cloned();
-                if let Some(mut client) = client {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        client.binary(Bytes::from(buf)),
-                    )
-                    .await;
+                if let Some(client) = bridge_state.web_client_map.lock().await.get(&addr) {
+                    client.send_packet(Bytes::from(buf));
                     return;
                 }
 
@@ -1579,6 +1572,61 @@ mod tests {
             peer.decapsulate(None, &received[..size], &mut output),
             TunnResult::Done
         ));
+    }
+
+    #[actix_web::test]
+    async fn stalled_browser_does_not_block_packets_of_other_browsers() {
+        use crate::{
+            tests::{browser_session, create_test_bridge_state, create_test_state},
+            ws_udp_bridge::WebClientQueue,
+        };
+        use actix_web::body::MessageBody;
+
+        let bridge = create_test_bridge_state(None);
+        let server_addr =
+            SocketAddr::from(([127, 0, 0, 1], bridge.socket.local_addr().unwrap().port()));
+        let stalled_device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut responses = Vec::new();
+        for udp in [&stalled_device, &device] {
+            let (session, _, response) = browser_session(b"");
+            let (queue, receiver) = WebClientQueue::new();
+            bridge
+                .web_client_map
+                .lock()
+                .await
+                .insert(udp.local_addr().unwrap(), queue);
+            actix_web::rt::spawn(receiver.forward(session));
+            responses.push(response);
+        }
+        let server = actix_web::rt::spawn(run_server(
+            bridge.clone(),
+            create_test_state(None),
+            Arc::new(GlobalSearchRateLimiter::new()),
+        ));
+
+        // More packets than the relay has slots.
+        for _ in 0..1500 {
+            stalled_device
+                .send_to(b"stalled", server_addr)
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        device.send_to(b"delivered", server_addr).await.unwrap();
+
+        let mut body = Box::pin(responses.pop().unwrap().into_body());
+        let frame = tokio::time::timeout(
+            Duration::from_secs(1),
+            futures_util::future::poll_fn(|cx| body.as_mut().poll_next(cx)),
+        )
+        .await
+        .expect("packet was not delivered")
+        .unwrap()
+        .unwrap();
+        assert_eq!(frame, &b"\x82\x09delivered"[..]);
+        server.abort();
     }
 
     #[actix_web::test]

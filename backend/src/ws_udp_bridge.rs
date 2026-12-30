@@ -23,7 +23,7 @@ use actix_web::rt::pin;
 use actix_web::web::Bytes;
 use actix_web::{get, rt, web, HttpRequest, HttpResponse};
 use actix_web_validator::Query;
-use actix_ws::{AggregatedMessage, Session};
+use actix_ws::{AggregatedMessage, AggregatedMessageStream, Closed, Session};
 use db_connector::models::wg_keys::WgKey;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl as _;
@@ -32,9 +32,11 @@ use futures_util::lock::Mutex;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
 use validator::{Validate, ValidationError};
 
 use crate::udp_server::management::RemoteConnMeta;
@@ -61,6 +63,68 @@ fn validate_key_id(key_id: &str) -> Result<(), ValidationError> {
     }
 }
 
+/// Fails if the client is gone or accepts no frame within `CLIENT_TIMEOUT`.
+async fn send_frame(frame: impl Future<Output = Result<(), Closed>>) -> Result<(), Closed> {
+    tokio::time::timeout(CLIENT_TIMEOUT, frame)
+        .await
+        .unwrap_or(Err(Closed))
+}
+
+/// Hands device packets to a client without ever waiting for it.
+#[derive(Clone)]
+pub struct WebClientQueue {
+    packets: mpsc::Sender<Bytes>,
+    reconnect: Arc<Notify>,
+}
+
+pub struct WebClientReceiver {
+    packets: mpsc::Receiver<Bytes>,
+    reconnect: Arc<Notify>,
+}
+
+impl WebClientQueue {
+    pub fn new() -> (Self, WebClientReceiver) {
+        let (sender, receiver) = mpsc::channel(64);
+        let reconnect = Arc::new(Notify::new());
+        (
+            Self {
+                packets: sender,
+                reconnect: reconnect.clone(),
+            },
+            WebClientReceiver {
+                packets: receiver,
+                reconnect,
+            },
+        )
+    }
+
+    /// Drops the packet if the queue is full, WireGuard tolerates the loss.
+    pub fn send_packet(&self, packet: Bytes) {
+        let _ = self.packets.try_send(packet);
+    }
+
+    /// Kept outside of the packet queue so a full queue cannot lose it.
+    pub fn request_reconnect(&self) {
+        self.reconnect.notify_one();
+    }
+}
+
+impl WebClientReceiver {
+    /// Returns once the client is gone or stopped reading.
+    pub async fn forward(mut self, mut session: Session) {
+        loop {
+            let sent = tokio::select! {
+                biased;
+                _ = self.reconnect.notified() => send_frame(session.text("reconnect")).await,
+                Some(packet) = self.packets.recv() => send_frame(session.binary(packet)).await,
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 pub struct WebClient<'a> {
     key_id: uuid::Uuid,
     charger_id: uuid::Uuid,
@@ -78,6 +142,7 @@ impl<'a> WebClient<'a> {
         bridge_state: web::Data<BridgeState<'a>>,
         conn_no: i32,
         session: Session,
+        queue: WebClientQueue,
     ) -> Self {
         let meta = RemoteConnMeta {
             charger_id,
@@ -89,12 +154,12 @@ impl<'a> WebClient<'a> {
             match map.get(&meta) {
                 Some(addr) => {
                     let mut client_map = bridge_state.web_client_map.lock().await;
-                    client_map.insert(*addr, session.clone());
+                    client_map.insert(*addr, queue);
                 }
                 None => {
                     drop(map);
                     let mut map = bridge_state.undiscovered_clients.lock().await;
-                    map.insert(meta, session.clone());
+                    map.insert(meta, queue);
                 }
             }
         }
@@ -109,10 +174,56 @@ impl<'a> WebClient<'a> {
         }
     }
 
-    pub async fn handle_message(&mut self, msg: AggregatedMessage, last_heartbeat: &mut Instant) {
+    /// Relays packets until the client leaves or stops reading, then cleans up.
+    pub async fn run(mut self, stream: AggregatedMessageStream, receiver: WebClientReceiver) {
+        let forward = receiver.forward(self.session.clone());
+        tokio::select! {
+            _ = forward => {}
+            _ = self.handle_client(stream) => {}
+        }
+        self.stop().await;
+    }
+
+    async fn handle_client(&mut self, mut stream: AggregatedMessageStream) {
+        let mut last_heartbeat = Instant::now();
+        let mut interval = interval(HEARTBEAT_INTERVAL);
+        loop {
+            let tick = interval.tick();
+            pin!(tick);
+
+            match futures_util::future::select(stream.next(), tick).await {
+                Either::Left((Some(Ok(AggregatedMessage::Close(_))), _)) => break,
+                Either::Left((Some(Ok(msg)), _)) => {
+                    if self.handle_message(msg, &mut last_heartbeat).await.is_err() {
+                        break;
+                    }
+                }
+                Either::Left((Some(err), _)) => {
+                    log::error!("Websocket Error during connection: {err:?}");
+                    break;
+                }
+                Either::Left((None, _)) => break,
+                Either::Right(_) => {
+                    if Instant::now().duration_since(last_heartbeat) > CLIENT_TIMEOUT {
+                        log::debug!("Client quietly quit.");
+                        break;
+                    }
+                    if send_frame(self.session.ping(b"")).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_message(
+        &mut self,
+        msg: AggregatedMessage,
+        last_heartbeat: &mut Instant,
+    ) -> Result<(), Closed> {
         match msg {
             AggregatedMessage::Ping(msg) => {
-                self.session.pong(&msg).await.unwrap();
+                send_frame(self.session.pong(&msg)).await?;
                 *last_heartbeat = Instant::now();
             }
             AggregatedMessage::Pong(_) => {
@@ -128,7 +239,7 @@ impl<'a> WebClient<'a> {
                     match map.get(&meta) {
                         Some(addr) => addr.to_owned(),
                         None => {
-                            return;
+                            return Ok(());
                         }
                     }
                 };
@@ -150,6 +261,7 @@ impl<'a> WebClient<'a> {
             }
             msg => log::info!("/ws got other msg: {msg:?}"),
         }
+        Ok(())
     }
 
     pub async fn stop(self) {
@@ -226,7 +338,7 @@ impl<'a> WebClient<'a> {
         // Release the key only after the old route and Disconnect command are
         // gone, so a reconnect cannot reuse it while cleanup is still running.
         self.app_state.keys_in_use.lock().await.remove(&self.key_id);
-        self.session.close(None).await.ok();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.session.close(None)).await;
     }
 }
 
@@ -353,8 +465,8 @@ async fn start_ws(
     )
     .await?;
 
-    let (resp, mut session, stream) = actix_ws::handle(&req, stream)?;
-    let mut stream = stream
+    let (resp, session, stream) = actix_ws::handle(&req, stream)?;
+    let stream = stream
         .aggregate_continuations()
         .max_continuation_size(2_usize.pow(20));
 
@@ -364,42 +476,18 @@ async fn start_ws(
     drop(keys_in_use);
 
     rt::spawn(async move {
-        let mut client = WebClient::new(
+        let (queue, receiver) = WebClientQueue::new();
+        let client = WebClient::new(
             keys.id,
             keys.charger_id,
             state,
             bridge_state,
             keys.connection_no,
-            session.clone(),
+            session,
+            queue,
         )
         .await;
-
-        let mut last_heartbeat = Instant::now();
-        let mut interval = interval(HEARTBEAT_INTERVAL);
-        loop {
-            let tick = interval.tick();
-            pin!(tick);
-
-            match futures_util::future::select(stream.next(), tick).await {
-                Either::Left((Some(Ok(AggregatedMessage::Close(_))), _)) => break,
-                Either::Left((Some(Ok(msg)), _)) => {
-                    client.handle_message(msg, &mut last_heartbeat).await
-                }
-                Either::Left((Some(err), _)) => {
-                    log::error!("Websocket Error during connection: {err:?}");
-                    break;
-                }
-                Either::Left((None, _)) => break,
-                Either::Right(_) => {
-                    if Instant::now().duration_since(last_heartbeat) > CLIENT_TIMEOUT {
-                        log::debug!("Client quietly quit.");
-                        break;
-                    }
-                    let _ = session.ping(b"").await;
-                }
-            }
-        }
-        client.stop().await;
+        client.run(stream, receiver).await;
     });
 
     Ok(resp)
@@ -408,7 +496,133 @@ async fn start_ws(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{browser_session, create_test_bridge_state, create_test_state};
     use uuid::Uuid;
+
+    impl WebClientReceiver {
+        pub(crate) fn is_idle(&mut self) -> bool {
+            use futures_util::FutureExt;
+            self.packets.is_empty() && self.reconnect.notified().now_or_never().is_none()
+        }
+    }
+
+    /// Runs a client whose connection accepts only `free_slots` more frames and
+    /// checks that it is closed and cleaned up. With `packets_then_resume` it gets
+    /// packets after 1 s and reads again after 18 s, otherwise it never reads.
+    async fn assert_stalled_client_is_closed(
+        incoming: &'static [u8],
+        free_slots: usize,
+        packets_then_resume: bool,
+    ) {
+        let app = create_test_state(None);
+        let bridge = create_test_bridge_state(None);
+        let (key, charger_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let meta = RemoteConnMeta {
+            charger_id,
+            conn_no: 1,
+        };
+        let addr = "127.0.0.1:12345".parse().unwrap();
+        app.keys_in_use.lock().await.insert(key);
+        bridge
+            .device_remote_conn_map
+            .lock()
+            .await
+            .insert(meta, addr);
+
+        let (mut session, stream, response) = browser_session(incoming);
+        for _ in 0..32 - free_slots {
+            session.ping(b"").await.unwrap();
+        }
+        let (queue, receiver) = WebClientQueue::new();
+        let packets = queue.clone();
+        let client = WebClient::new(
+            key,
+            charger_id,
+            app.clone(),
+            bridge.clone(),
+            1,
+            session,
+            queue,
+        )
+        .await;
+        assert!(bridge.web_client_map.lock().await.contains_key(&addr));
+
+        let browser = async move {
+            let body = response.into_body();
+            if packets_then_resume {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                for _ in 0..64 {
+                    packets.send_packet(Bytes::from_static(b"packet"));
+                }
+                tokio::time::sleep(Duration::from_secs(17)).await;
+                let _ = actix_web::body::to_bytes(body).await;
+            }
+            std::future::pending::<()>().await
+        };
+        let stream = stream.aggregate_continuations();
+        let run = tokio::time::timeout(
+            CLIENT_TIMEOUT + HEARTBEAT_INTERVAL + Duration::from_secs(5),
+            client.run(stream, receiver),
+        );
+        tokio::select! {
+            result = run => result.expect("stalled client was not closed"),
+            _ = browser => unreachable!(),
+        }
+
+        assert!(app.keys_in_use.lock().await.is_empty());
+        assert!(bridge.web_client_map.lock().await.is_empty());
+        assert!(bridge.device_remote_conn_map.lock().await.is_empty());
+    }
+
+    #[actix_web::test]
+    async fn client_that_stops_reading_is_closed() {
+        tokio::time::pause();
+        // The first pong takes the free slot, so the second one stalls.
+        const TWO_MASKED_PINGS: &[u8] = &[0x89, 0x80, 0, 0, 0, 0, 0x89, 0x80, 0, 0, 0, 0];
+
+        assert_stalled_client_is_closed(b"", 1, false).await;
+        assert_stalled_client_is_closed(TWO_MASKED_PINGS, 1, false).await;
+        // The first ping and packet take the free slots. The next packet times
+        // out after 16 s, the ping sent after 5 s only would after 20 s. Reading
+        // resumes in between, so only the stalled packet can close the client.
+        assert_stalled_client_is_closed(b"", 2, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwarding_ends_when_the_client_stops_reading() {
+        let (session, _stream, _response) = browser_session(b"");
+        let (queue, receiver) = WebClientQueue::new();
+        for _ in 0..64 {
+            queue.send_packet(Bytes::from_static(b"packet"));
+        }
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(CLIENT_TIMEOUT * 2, receiver.forward(session))
+            .await
+            .expect("forwarding did not end");
+        assert_eq!(start.elapsed().as_secs(), CLIENT_TIMEOUT.as_secs());
+    }
+
+    #[actix_web::test]
+    async fn full_packet_queue_does_not_lose_the_reconnect_request() {
+        let (session, _stream, response) = browser_session(b"");
+        let (queue, receiver) = WebClientQueue::new();
+        for _ in 0..1000 {
+            queue.send_packet(Bytes::from_static(b"packet"));
+        }
+        queue.request_reconnect();
+
+        let close = session.clone();
+        let forward = rt::spawn(receiver.forward(session));
+        let body = rt::spawn(actix_web::body::to_bytes(response.into_body()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        close.close(None).await.unwrap();
+        let frames = body.await.unwrap().unwrap();
+        forward.abort();
+
+        assert!(frames.starts_with(b"\x81\x09reconnect"));
+        let packets = frames.windows(6).filter(|frame| *frame == b"packet");
+        assert_eq!(packets.count(), 64);
+    }
 
     #[actix_web::test]
     async fn cancelling_open_during_discovery_wait_releases_socket_without_registration() {
